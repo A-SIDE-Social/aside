@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { getClient, query } from '../db/pool';
 import { config } from '../config';
-import { writeLimit } from '../middleware/rateLimit';
+import { uploadLimit, writeLimit } from '../middleware/rateLimit';
 import { asyncHandler, isMutualFollow, resolvePostMedia, resolveAvatarUrl, getUserSubscriptionStatus, parseBeforeCursor } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { getPresignedUploadUrl, storageKeyFromUrl } from '../storage';
@@ -11,6 +11,7 @@ import { notifyNewPost } from '../firebase';
 import { verifyPostAccess } from '../lib/postAccess';
 import { postAudiencePredicate, resolvePostAudience } from '../lib/postAudience';
 import { assertPostMediaWithinLimit } from '../lib/postMediaLimit';
+import { assertUploadType } from '../lib/uploadTypes';
 import { assertMediaKey, claimMediaKeys, recordUpload } from '../lib/mediaOwnership';
 import { processMediaDeletionQueue } from '../services/mediaDeletion';
 
@@ -19,10 +20,11 @@ const router = Router();
 // POST /upload-url - Get presigned upload URL(s)
 router.post(
   '/upload-url',
+  uploadLimit,
   asyncHandler(async (req: any, res: any) => {
     const { content_type, count = 1 } = req.body;
-    if (!content_type) throw new AppError(400, 'content_type is required');
-    if (count < 1 || count > LIMITS.maxPhotosPerPost) {
+    assertUploadType(content_type, 'images and videos');
+    if (!Number.isInteger(count) || count < 1 || count > LIMITS.maxPhotosPerPost) {
       throw new AppError(400, `count must be between 1 and ${LIMITS.maxPhotosPerPost}`);
     }
 

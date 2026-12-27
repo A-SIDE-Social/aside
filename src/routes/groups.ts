@@ -1,11 +1,21 @@
 import { Router } from 'express';
-import { query } from '../db/pool';
+import { inTransaction, query } from '../db/pool';
 import { writeLimit } from '../middleware/rateLimit';
-import { asyncHandler, isMutualFollow, resolveAvatarUrl } from '../helpers';
+import { asyncHandler, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { LIMITS } from '../constants';
 
 const router = Router();
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function checkDetails({ name, color, position }: { name?: unknown; color?: unknown; position?: unknown }) {
+  if (name != null && (typeof name !== 'string' || !name || name.length > LIMITS.maxGroupNameLength)) {
+    throw new AppError(400, `name must be ${LIMITS.maxGroupNameLength} characters or fewer`);
+  }
+  if (color != null && (typeof color !== 'string' || color.length > 32)) throw new AppError(400, 'Invalid color');
+  if (position != null && !Number.isInteger(position)) throw new AppError(400, 'position must be a whole number');
+}
 
 // GET / - List current user's groups
 router.get(
@@ -32,9 +42,7 @@ router.post(
     const { name, color, position } = req.body;
 
     if (!name) throw new AppError(400, 'name is required');
-    if (name.length > LIMITS.maxGroupNameLength) {
-      throw new AppError(400, `name must be ${LIMITS.maxGroupNameLength} characters or fewer`);
-    }
+    checkDetails(req.body);
 
     // Check group count limit
     const { rows: countRows } = await query(
@@ -77,12 +85,10 @@ router.patch(
     );
     if (existing.length === 0) throw new AppError(404, 'Group not found');
 
-    if (name !== undefined && name.length > 30) {
-      throw new AppError(400, 'name must be 30 characters or fewer');
-    }
+    checkDetails(req.body);
 
     // Check name uniqueness if name is being changed
-    if (name !== undefined && name !== existing[0].name) {
+    if (name != null && name !== existing[0].name) {
       const { rows: dup } = await query(
         'SELECT id FROM groups WHERE user_id = $1 AND name = $2 AND id != $3',
         [userId, name, id],
@@ -185,23 +191,26 @@ router.put(
     );
     if (existing.length === 0) throw new AppError(404, 'Group not found');
 
-    // Verify all user_ids are mutual follows
-    for (const uid of user_ids) {
-      const mutual = await isMutualFollow(userId, uid);
-      if (!mutual) throw new AppError(400, `User ${uid} is not a mutual follow`);
+    if (user_ids.some((uid: unknown) => typeof uid !== 'string' || !UUID.test(uid))) {
+      throw new AppError(400, 'user_ids must contain valid ids');
+    }
+    const members = [...new Set((user_ids as string[]).map((uid) => uid.toLowerCase()))];
+    const { rows: connected } = await query(
+      `SELECT u.id FROM users u
+       JOIN follows f1 ON f1.follower_id = $1 AND f1.followee_id = u.id
+       JOIN follows f2 ON f2.follower_id = u.id AND f2.followee_id = $1
+       WHERE u.id = ANY($2::uuid[]) AND u.deleted_at IS NULL`, [userId, members]);
+    if (connected.length !== members.length) {
+      throw new AppError(400, 'Everyone on a list must be a mutual follow');
     }
 
-    // Delete existing members
-    await query('DELETE FROM group_members WHERE group_id = $1', [id]);
-
-    // Insert new members
-    if (user_ids.length > 0) {
-      const values = user_ids.map((_: string, i: number) => `($1, $${i + 2})`).join(', ');
-      await query(
-        `INSERT INTO group_members (group_id, member_user_id) VALUES ${values}`,
-        [id, ...user_ids],
-      );
-    }
+    // Together, so a failure can't leave the list empty.
+    await inTransaction(async (client) => {
+      await client.query('SELECT 1 FROM groups WHERE id = $1 FOR UPDATE', [id]);
+      await client.query('DELETE FROM group_members WHERE group_id = $1', [id]);
+      await client.query(
+        'INSERT INTO group_members (group_id, member_user_id) SELECT $1, unnest($2::uuid[])', [id, members]);
+    });
 
     res.json({ message: 'Members updated' });
   }),

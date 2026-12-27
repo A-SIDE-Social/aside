@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { raw, Router } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { config } from '../config';
@@ -12,6 +12,7 @@ const uploadsDir = path.join(__dirname, '../../uploads');
 // PUT /posts/upload/:filename - Dev-only local file upload (no auth, like S3 presigned URLs)
 router.put(
   '/posts/upload/:filename',
+  raw({ type: ['image/*', 'video/*'], limit: '50mb' }),
   asyncHandler(async (req: any, res: any) => {
     if (config.nodeEnv !== 'development' && config.nodeEnv !== 'test') {
       throw new AppError(404, 'Not found');

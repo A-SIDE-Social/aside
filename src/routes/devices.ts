@@ -85,7 +85,7 @@ router.post(
   '/token',
   asyncHandler(async (req: any, res: any) => {
     const userId = (req as any).user?.userId;
-    const { token, platform } = req.body;
+    const { token, platform } = req.body ?? {};
 
     if (!token || typeof token !== 'string') {
       throw new AppError(400, 'token is required');
@@ -96,10 +96,10 @@ router.post(
 
     // Upsert: if token exists (maybe from another user on same device), update user_id
     await query(
-      `INSERT INTO device_tokens (user_id, token, platform)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (token) DO UPDATE SET user_id = $1, updated_at = now()`,
-      [userId, token, platform],
+      `INSERT INTO device_tokens (user_id, token, platform, session_id)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (token) DO UPDATE SET user_id = $1, session_id = $4, updated_at = now()`,
+      [userId, token, platform, req.user!.sessionId ?? null],
     );
 
     res.json({ message: 'Token registered' });
@@ -107,24 +107,19 @@ router.post(
 );
 
 // DELETE /token — Unregister a device token (on logout)
-router.delete(
-  '/token',
-  asyncHandler(async (req: any, res: any) => {
-    const userId = (req as any).user?.userId;
-    const { token } = req.body;
+export const unregisterPushToken = asyncHandler(async (req: any, res: any) => {
+  const token = req.body?.token;
+  if (!token || typeof token !== 'string') {
+    throw new AppError(400, 'token is required');
+  }
 
-    if (!token || typeof token !== 'string') {
-      throw new AppError(400, 'token is required');
-    }
+  await query(
+    'DELETE FROM device_tokens WHERE token = $1 AND user_id = $2',
+    [token, req.user!.userId],
+  );
 
-    await query(
-      'DELETE FROM device_tokens WHERE token = $1 AND user_id = $2',
-      [token, userId],
-    );
-
-    res.json({ message: 'Token unregistered' });
-  }),
-);
+  res.json({ message: 'Token unregistered' });
+});
 
 // ---------- E2EE key registry (Phase 1c) ----------
 

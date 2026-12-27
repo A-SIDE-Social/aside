@@ -3,10 +3,12 @@ import crypto from 'crypto';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
+import type { AddressInfo } from 'net';
 import { app } from '../src/app';
 import { pool, query } from '../src/db/pool';
 import { initSocket } from '../src/socket';
 import { generateAccessToken } from '../src/middleware/auth';
+import { newSessionCredential } from '../src/services/refreshSession';
 
 export { app, pool, query, generateAccessToken };
 
@@ -34,6 +36,20 @@ export async function createTestUser(overrides: Partial<{
   const user = rows[0];
   const token = generateAccessToken(user.id);
   return { user, token };
+}
+
+// A login session, with the credentials the app would hold for it
+export async function login(userId: string) {
+  const id = crypto.randomUUID();
+  const refresh_token = newSessionCredential(id);
+  await query(`INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, rotation_enabled)
+    VALUES ($1, $2, $3, now() + interval '1 day', true)`,
+    [id, userId, crypto.createHash('sha256').update(refresh_token).digest('hex')]);
+  return { id, refresh_token, token: generateAccessToken(userId, id) };
+}
+
+export function serverUrl(): string {
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
 // Confirms deletion the way the app does, with a login session and an email code

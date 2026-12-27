@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { getClient, query } from '../db/pool';
-import { writeLimit } from '../middleware/rateLimit';
+import { uploadLimit, writeLimit } from '../middleware/rateLimit';
 import { asyncHandler, resolveAvatarUrl, resolveMediaUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { config } from '../config';
 import { getPresignedUploadUrl } from '../storage';
+import { assertUploadType } from '../lib/uploadTypes';
 import { assertMediaKey, claimMediaKeys, recordUpload } from '../lib/mediaOwnership';
 
 const router = Router();
@@ -21,6 +22,7 @@ router.get(
        FROM stories s
        JOIN users u ON u.id = s.user_id
        WHERE s.expires_at > NOW()
+         AND u.deleted_at IS NULL
          AND (
            s.user_id = $1
            OR s.user_id IN (
@@ -63,9 +65,10 @@ router.get(
 // POST /upload-url - Get presigned upload URL for story media
 router.post(
   '/upload-url',
+  uploadLimit,
   asyncHandler(async (req: any, res: any) => {
     const { content_type } = req.body;
-    if (!content_type) throw new AppError(400, 'content_type is required');
+    assertUploadType(content_type, 'images and videos');
 
     const key = `${uuidv4()}`;
     const isDev = config.nodeEnv === 'development' || config.nodeEnv === 'test';
@@ -94,7 +97,7 @@ router.post(
     const { key, media_type } = req.body;
 
     if (!key) throw new AppError(400, 'key is required');
-    if (!media_type) throw new AppError(400, 'media_type is required');
+    if (!['photo', 'video'].includes(media_type)) throw new AppError(400, 'media_type must be photo or video');
     assertMediaKey(key);
 
     const client = await getClient();

@@ -401,6 +401,31 @@ export const openApiSpec = {
       },
     },
 
+    '/auth/sessions/end-others': {
+      post: {
+        tags: ['Auth'],
+        summary: 'Sign out everywhere except this device',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object' as const,
+                required: ['refresh_token'],
+                properties: { refresh_token: { type: 'string', description: 'The login to keep' } },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': {
+            description: 'Other sessions ended',
+            content: { 'application/json': { schema: { type: 'object' as const, properties: { ended: { type: 'integer' } } } } },
+          },
+        },
+      },
+    },
+
     // ─── Users ──────────────────────────────────────────────────────────
     '/users/me': {
       get: {
@@ -1556,46 +1581,6 @@ export const openApiSpec = {
           '201': {
             description: 'Message sent',
             content: { 'application/json': { schema: { type: 'object' as const, properties: { message: { $ref: '#/components/schemas/Message' } } } } },
-          },
-        },
-      },
-    },
-    '/conversations/{id}/upload-url': {
-      post: {
-        tags: ['Conversations'],
-        summary: 'Get presigned upload URL for conversation media',
-        security: [{ BearerAuth: [] }],
-        parameters: [
-          { name: 'id', in: 'path' as const, required: true, schema: { type: 'string', format: 'uuid' } },
-        ],
-        requestBody: {
-          required: true,
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object' as const,
-                required: ['content_type'],
-                properties: {
-                  content_type: { type: 'string' },
-                },
-              },
-            },
-          },
-        },
-        responses: {
-          '200': {
-            description: 'Upload URL',
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object' as const,
-                  properties: {
-                    upload_url: { type: 'string' },
-                    key: { type: 'string' },
-                  },
-                },
-              },
-            },
           },
         },
       },

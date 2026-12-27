@@ -6,6 +6,11 @@ export type Queryable = { query: (text: string, values?: any[]) => Promise<{ row
 
 export const digest = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
 
+/** SQL for a login session that hasn't been ended. Arguments are column names or parameters. */
+export const sessionIsLive = (id: string, userId: string) => `EXISTS (
+  SELECT 1 FROM refresh_tokens live WHERE live.id = ${id} AND live.user_id = ${userId}
+    AND live.revoked_at IS NULL AND live.expires_at > now())`;
+
 export const sessionChanged = () =>
   new AppError(409, 'Refresh the current session and retry.', undefined, 'key_session_changed');
 

@@ -84,6 +84,19 @@ export const inviteValidateLimit: RequestHandler = isTest
       message: { error: 'Too many attempts, please try again later' },
     });
 
+// Upload links handed out per account. A ten-photo post asks for ten.
+export const uploadLimit: RequestHandler = isTest
+  ? noop
+  : rateLimit({
+      windowMs: 60 * 60 * 1000,
+      max: isDev ? 2000 : 300,
+      keyGenerator: (req, res) => (req as any).user?.userId ?? ipKeyGenerator(req.ip ?? '', false),
+      standardHeaders: true,
+      legacyHeaders: false,
+      validate: { trustProxy: false },
+      message: { error: 'Too many uploads, please try again later' },
+    });
+
 // Per-user bucket for GET /v1/users/:id/keybundle. Each request
 // consumes one of the target user's one-time prekeys, so an abusive
 // caller could exhaust a victim's OTPK supply quickly without a cap.

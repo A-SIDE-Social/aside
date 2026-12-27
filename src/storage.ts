@@ -66,6 +66,10 @@ export async function readVoiceCaption(key: string): Promise<Buffer> {
   return Buffer.from(await result.Body.transformToByteArray());
 }
 
+// Without this the SDK leaves the type out of the signature, and a link asked
+// for as a photo could be used to upload anything.
+const SIGNED_UPLOAD_HEADERS = new Set(['host', 'content-type']);
+
 /**
  * Generate a presigned PUT URL for uploading a file to object storage.
  * Works with AWS S3 and any S3-compatible provider (DO Spaces, MinIO, etc.)
@@ -81,7 +85,7 @@ export async function getPresignedUploadUrl(
     ContentType: contentType,
     ACL: config.mediaSignedUrls && !isPublicMediaKey(key) ? 'private' : 'public-read',
   });
-  return getSignedUrl(client, command, { expiresIn: 3600 });
+  return getSignedUrl(client, command, { expiresIn: 3600, signableHeaders: SIGNED_UPLOAD_HEADERS });
 }
 
 /**
@@ -101,7 +105,7 @@ export async function getPresignedPrivateUploadUrl(
     ContentType: contentType,
     ACL: 'private',
   });
-  return getSignedUrl(client, command, { expiresIn: 600 }); // 10 min
+  return getSignedUrl(client, command, { expiresIn: 600, signableHeaders: SIGNED_UPLOAD_HEADERS }); // 10 min
 }
 
 /**
@@ -188,6 +192,8 @@ export function storageKeyFromUrl(value: string): string | null {
  * Otherwise uses CDN_URL if configured, or builds the S3/Spaces direct URL.
  */
 export function resolveStorageUrl(key: string): string {
+  // These have their own access checks and must never get a link here.
+  if (/^\/*(dm|voice-captions)\//i.test(key)) return '';
   if (config.mediaSignedUrls && !isPublicMediaKey(key)) return signedMediaUrl(key);
   if (config.cdnUrl) {
     return `${config.cdnUrl}/${key}`;

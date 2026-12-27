@@ -1,6 +1,5 @@
 import { Router } from 'express';
-import { v4 as uuidv4 } from 'uuid';
-import { getClient, query } from '../db/pool';
+import { inTransaction, query } from '../db/pool';
 import { writeLimit } from '../middleware/rateLimit';
 import { asyncHandler, isMutualFollow, resolveAvatarUrl, getUserSubscriptionStatus, parseBeforeCursor } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
@@ -19,6 +18,9 @@ const MAX_GROUP_MEMBERS = 10;
 // Max length for a group conversation name. Mirrors the DB check
 // (1–50) so we can reject client-side before the INSERT.
 const MAX_GROUP_NAME_LENGTH = 50;
+
+// Photos are uploaded separately, so a message only holds text and keys.
+const MAX_CIPHERTEXT_LENGTH = 64 * 1024;
 
 // Loose UUID v4 shape check — same as comments.ts.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -42,24 +44,15 @@ async function getConversation(conversationId: string): Promise<any | null> {
 }
 
 // Returns null if a direct conversation already exists.
-async function createConversation(insert: string, values: unknown[], members: string[]): Promise<any | null> {
-  const client = await getClient();
-  try {
-    await client.query('BEGIN');
+const createConversation = (insert: string, values: unknown[], members: string[]): Promise<any | null> =>
+  inTransaction(async (client) => {
     const { rows } = await client.query(insert, values);
     if (rows.length) {
       await client.query(`INSERT INTO conversation_members (conversation_id, user_id)
         SELECT $1, unnest($2::uuid[])`, [rows[0].id, members]);
     }
-    await client.query('COMMIT');
     return rows[0] ?? null;
-  } catch (error) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw error;
-  } finally {
-    client.release();
-  }
-}
+  });
 
 async function loadMembers(conversationId: string, req: any): Promise<any[]> {
   const { rows } = await query(
@@ -106,7 +99,7 @@ router.get(
               cm.last_read_at,
               (SELECT COUNT(*) FROM messages m
                WHERE m.conversation_id = c.id
-                 AND m.created_at > COALESCE(cm.last_read_at, '1970-01-01')
+                 AND m.created_at > COALESCE(cm.last_read_at, cm.joined_at)
                  AND m.sender_id != $1
                  AND m.envelope_type IS DISTINCT FROM 'signal_skdm') AS unread_count
        FROM conversations c
@@ -176,7 +169,7 @@ router.get(
                ORDER BY m.created_at DESC LIMIT 1) AS last_unencrypted_at,
               (SELECT COUNT(*) FROM messages m
                WHERE m.conversation_id = c.id
-                 AND m.created_at > COALESCE(cm.last_read_at, '1970-01-01')
+                 AND m.created_at > COALESCE(cm.last_read_at, cm.joined_at)
                  AND m.sender_id != $1) AS unread_count
        FROM conversations c
        JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = $1
@@ -429,26 +422,25 @@ router.post(
       throw new AppError(403, 'New members must be mutual follows of the creator');
     }
 
-    // Phase 1f: bump the conversation epoch BEFORE inserting the new
-    // members so we can stamp their `joined_at_epoch` at the new
-    // value. This signals existing senders that their sender-key
-    // chains are stale — on their next send, they rotate and
-    // redistribute, giving the new member a chain they can decrypt
-    // from (and forward-secreting any old chains the removed member
-    // would have had). Wrap in a transaction so either both the
-    // epoch bump AND the member insert land, or neither does.
-    const { rows: bumpRows } = await query(
-      'UPDATE conversations SET epoch = epoch + 1 WHERE id = $1 RETURNING epoch',
-      [id],
-    );
-    const newEpoch = bumpRows[0].epoch;
-
-    const values = toAdd.map((_u, i) => `($1, $${i + 2}, $${toAdd.length + 2})`).join(', ');
-    await query(
-      `INSERT INTO conversation_members (conversation_id, user_id, joined_at_epoch) VALUES ${values}
-       ON CONFLICT DO NOTHING`,
-      [id, ...toAdd, newEpoch],
-    );
+    // The new epoch makes everyone's next send rotate their group key and
+    // share it with the new members. Counted again under a lock, since
+    // someone else may have been added while we checked.
+    const newEpoch = await inTransaction(async (client) => {
+      const { rows: [group] } = await client.query(
+        'SELECT created_by FROM conversations WHERE id = $1 FOR UPDATE', [id]);
+      if (group?.created_by !== userId) throw new AppError(403, 'Only the creator can modify membership');
+      const { rows: [{ epoch }] } = await client.query(
+        'UPDATE conversations SET epoch = epoch + 1 WHERE id = $1 RETURNING epoch', [id]);
+      await client.query(
+        `INSERT INTO conversation_members (conversation_id, user_id, joined_at_epoch)
+         SELECT $1, unnest($2::uuid[]), $3 ON CONFLICT DO NOTHING`, [id, toAdd, epoch]);
+      const { rows: [{ count }] } = await client.query(
+        'SELECT count(*)::int AS count FROM conversation_members WHERE conversation_id = $1', [id]);
+      if (count > MAX_GROUP_MEMBERS) {
+        throw new AppError(400, `Adding these members would exceed the ${MAX_GROUP_MEMBERS}-member limit`);
+      }
+      return epoch;
+    });
 
     const members = await loadMembers(id, req);
     // Return the updated epoch so the client can round-trip it
@@ -479,22 +471,15 @@ router.delete(
       throw new AppError(400, 'Creators cannot remove themselves; use /leave instead');
     }
 
+    // The new epoch makes the remaining members rotate their group keys, so
+    // the ones this person still holds can't read anything sent later.
     const { rowCount } = await query(
-      'DELETE FROM conversation_members WHERE conversation_id = $1 AND user_id = $2',
+      `WITH removed AS (
+         DELETE FROM conversation_members WHERE conversation_id = $1 AND user_id = $2 RETURNING 1)
+       UPDATE conversations SET epoch = epoch + 1 WHERE id = $1 AND EXISTS (SELECT 1 FROM removed)`,
       [id, targetUserId],
     );
     if (rowCount === 0) throw new AppError(404, 'Member not found in this conversation');
-
-    // Phase 1f: bump epoch so remaining senders rotate their
-    // sender-key chains on their next send. Without this, a
-    // removed member who still has a (stale) sender-key store
-    // could decrypt any future group message they somehow
-    // received — server won't fan out to them, but the chain
-    // itself would still be valid. Rotation forward-secrets.
-    await query(
-      'UPDATE conversations SET epoch = epoch + 1 WHERE id = $1',
-      [id],
-    );
 
     res.json({ message: 'Member removed' });
   }),
@@ -524,71 +509,46 @@ router.post(
       throw new AppError(400, 'Cannot leave a direct conversation — delete it instead');
     }
 
-    await assertMember(id, userId);
-
-    // Fetch remaining members (everyone except the leaver).
-    const { rows: otherMembers } = await query(
-      'SELECT user_id FROM conversation_members WHERE conversation_id = $1 AND user_id != $2',
-      [id, userId],
-    );
-    const isCreator = conv.created_by === userId;
-
-    // Creator leaving with others remaining → require + validate transfer.
-    if (isCreator && otherMembers.length > 0) {
-      if (!new_admin_id) {
-        // `requires_admin_transfer` is a hint for clients that want to
-        // render a "pick new admin" sheet without having to pattern-match
-        // the error message.
-        return res.status(400).json({
-          error: 'Transfer admin before leaving',
-          requires_admin_transfer: true,
-        });
-      }
-      if (typeof new_admin_id !== 'string' || !UUID_RE.test(new_admin_id)) {
-        throw new AppError(400, 'new_admin_id must be a valid UUID');
-      }
-      if (new_admin_id === userId) {
-        throw new AppError(400, 'Cannot transfer admin to yourself');
-      }
-      const isNewAdminMember = otherMembers.some(
-        (r: any) => r.user_id === new_admin_id,
-      );
-      if (!isNewAdminMember) {
-        throw new AppError(400, 'new_admin_id must be a current member of the group');
-      }
-
-      // Transfer admin. Runs before the DELETE below so the group is
-      // never in a "no creator" state between the two statements.
-      await query(
-        'UPDATE conversations SET created_by = $1 WHERE id = $2',
-        [new_admin_id, id],
-      );
+    if (new_admin_id && (typeof new_admin_id !== 'string' || !UUID_RE.test(new_admin_id))) {
+      throw new AppError(400, 'new_admin_id must be a valid UUID');
     }
+    if (new_admin_id === userId) throw new AppError(400, 'Cannot transfer admin to yourself');
 
-    await query(
-      'DELETE FROM conversation_members WHERE conversation_id = $1 AND user_id = $2',
-      [id, userId],
-    );
+    const outcome = await inTransaction(async (client) => {
+      const { rows: [group] } = await client.query(
+        'SELECT created_by FROM conversations WHERE id = $1 FOR UPDATE', [id]);
+      const { rows } = await client.query(
+        'SELECT user_id FROM conversation_members WHERE conversation_id = $1', [id]);
+      const members = new Set(rows.map((row) => row.user_id));
+      if (!group || !members.delete(userId)) throw new AppError(403, 'Not a member of this conversation');
 
-    if (otherMembers.length === 0) {
-      // Hard-delete — cleans messages first (no cascade) then the row.
-      await query('DELETE FROM messages WHERE conversation_id = $1', [id]);
-      await query('DELETE FROM conversations WHERE id = $1', [id]);
-      return res.json({
-        message: 'Left and dissolved the group (no members remaining)',
-        dissolved: true,
-      });
+      if (!members.size) {
+        await client.query('DELETE FROM messages WHERE conversation_id = $1', [id]);
+        await client.query('DELETE FROM conversations WHERE id = $1', [id]);
+        return 'dissolved';
+      }
+      if (group.created_by === userId) {
+        if (!new_admin_id) return 'needs_admin';
+        if (!members.has(new_admin_id.toLowerCase())) {
+          throw new AppError(400, 'new_admin_id must be a current member of the group');
+        }
+        await client.query('UPDATE conversations SET created_by = $1 WHERE id = $2', [new_admin_id, id]);
+      }
+      await client.query(
+        'DELETE FROM conversation_members WHERE conversation_id = $1 AND user_id = $2', [id, userId]);
+      // As with removal, the remaining members rotate their group keys.
+      await client.query('UPDATE conversations SET epoch = epoch + 1 WHERE id = $1', [id]);
+      return 'left';
+    });
+
+    if (outcome === 'needs_admin') {
+      // `requires_admin_transfer` lets clients show a "pick new admin" sheet
+      // without matching the error text.
+      return res.status(400).json({ error: 'Transfer admin before leaving', requires_admin_transfer: true });
     }
-
-    // Phase 1f: bump epoch so the remaining senders forward-secret
-    // their sender-key chains against the departing user. Same logic
-    // as DELETE /:id/members/:userId — a leaver who retained a stale
-    // SenderKeyRecord shouldn't be able to decrypt anything new.
-    await query(
-      'UPDATE conversations SET epoch = epoch + 1 WHERE id = $1',
-      [id],
-    );
-
+    if (outcome === 'dissolved') {
+      return res.json({ message: 'Left and dissolved the group (no members remaining)', dissolved: true });
+    }
     res.json({ message: 'Left the group', dissolved: false });
   }),
 );
@@ -609,11 +569,15 @@ router.get(
     // Phase 1f: per-recipient SKDM rows (`recipient_id` set) are
     // visible only to the targeted user. Any other row
     // (`recipient_id IS NULL`) fans out to every member as before.
+    // Group members only see what was sent after they joined.
     const { rows: messages } = await query(
       `SELECT m.*, u.username AS sender_username, u.display_name AS sender_display_name, u.avatar_url AS sender_avatar_url
        FROM messages m
        JOIN users u ON u.id = m.sender_id
+       JOIN conversations c ON c.id = m.conversation_id
+       JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = $4
        WHERE m.conversation_id = $1
+         AND (c.conversation_type = 'direct' OR m.created_at >= cm.joined_at)
          AND (m.recipient_id IS NULL OR m.recipient_id = $4)
          AND ($2::timestamptz IS NULL OR m.created_at < $2)
          AND ($3::int IS NULL OR m.created_at > NOW() - make_interval(days => $3))
@@ -626,11 +590,14 @@ router.get(
     if (feedHistoryDays != null) {
       const { rows: olderCheck } = await query(
         `SELECT EXISTS (
-           SELECT 1 FROM messages
-           WHERE conversation_id = $1
-             AND created_at <= NOW() - make_interval(days => $2)
+           SELECT 1 FROM messages m
+           JOIN conversations c ON c.id = m.conversation_id
+           JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.user_id = $3
+           WHERE m.conversation_id = $1
+             AND (c.conversation_type = 'direct' OR m.created_at >= cm.joined_at)
+             AND m.created_at <= NOW() - make_interval(days => $2)
          ) AS has_older`,
-        [id, feedHistoryDays],
+        [id, feedHistoryDays, userId],
       );
       hasOlderMessages = olderCheck[0]?.has_older ?? false;
     }
@@ -691,6 +658,7 @@ router.post(
         'envelope_type must be signal_1to1, signal_group, or signal_skdm',
       );
     }
+    if (ciphertext.length > MAX_CIPHERTEXT_LENGTH) throw new AppError(413, 'This message is too long to send.');
     const ciphertextBuf = Buffer.from(ciphertext, 'base64');
     if (ciphertextBuf.length === 0) {
       throw new AppError(400, 'ciphertext did not decode to any bytes');
@@ -859,22 +827,6 @@ router.post(
 
     res.status(201).json({ message });
   })),
-);
-
-// POST /:id/upload-url - Get presigned upload URL for conversation media.
-// Unchanged from pre-groups version — storage is ambient to member count.
-router.post(
-  '/:id/upload-url',
-  asyncHandler(async (req: any, res: any) => {
-    const { content_type } = req.body;
-    if (!content_type) throw new AppError(400, 'content_type is required');
-
-    const key = uuidv4();
-    res.json({
-      upload_url: `https://storage.example.com/uploads/${key}?content_type=${encodeURIComponent(content_type)}`,
-      key,
-    });
-  }),
 );
 
 // POST /:id/read - Mark conversation as read.

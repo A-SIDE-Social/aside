@@ -28,7 +28,7 @@ describe('User deletion policy', () => {
         ORDER BY tc.table_name, kcu.column_name`,
     );
 
-    expect(rows).toHaveLength(37);
+    expect(rows).toHaveLength(38);
     expect(rows).toContainEqual({
       table_name: 'post_voice_captions',
       column_name: 'uploaded_by_user_id',

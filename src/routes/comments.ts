@@ -10,7 +10,7 @@ import { notifyComment, notifyCommentReply } from '../firebase';
 // to src/lib/postAccess.ts so reactions, posts, and comments share
 // one canonical authorization check — drift between callers would
 // silently expose private posts.
-import { verifyCommentAccess, verifyPostAccess } from '../lib/postAccess';
+import { canSeePost, verifyCommentAccess, verifyPostAccess } from '../lib/postAccess';
 
 // UUID v4 shape. Loose enough for all gen_random_uuid() outputs.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -132,7 +132,8 @@ router.post(
     const samePerson = parentUserId != null && post.user_id === parentUserId;
 
     const recipients: { userId: string; type: 'comment' | 'comment_reply' }[] = [];
-    if (parentUserId != null && !parentIsCommenter) {
+    // They may have lost access to the post since they commented.
+    if (parentUserId != null && !parentIsCommenter && await canSeePost(postId, parentUserId)) {
       recipients.push({ userId: parentUserId, type: 'comment_reply' });
     }
     if (!authorIsCommenter && !samePerson) {

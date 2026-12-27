@@ -34,6 +34,7 @@ export async function isMutualFollow(userA: string, userB: string): Promise<bool
       JOIN follows f2
         ON f2.follower_id = f1.followee_id
         AND f2.followee_id = f1.follower_id
+      JOIN users u ON u.id = f1.followee_id AND u.deleted_at IS NULL
       WHERE f1.follower_id = $1
         AND f1.followee_id = $2
     ) AS is_mutual`,

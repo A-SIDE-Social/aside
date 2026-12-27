@@ -22,6 +22,7 @@ import { config } from '../config';
 import { authLimit, writeLimit } from '../middleware/rateLimit';
 import { asyncHandler } from '../helpers';
 import { generateAccessToken } from '../middleware/auth';
+import { closeEndedConnections } from '../socket';
 import { requestEmailOtp, usesReviewCode, verifyEmailOtp } from '../services/emailOtp';
 import { normalizeEmail } from '../lib/emailAddress';
 import { AppError } from '../middleware/errorHandler';
@@ -285,7 +286,7 @@ adminRouter.get(
   asyncHandler(async (req: Request, res: Response) => {
     const search = String(req.query?.search ?? '').trim();
     const limit = 50;
-    const offset = Math.max(0, parseInt(String(req.query?.offset ?? '0'), 10));
+    const offset = Math.max(0, parseInt(String(req.query?.offset ?? '0'), 10) || 0);
 
     const params: any[] = [];
     let where = '';
@@ -611,6 +612,8 @@ adminRouter.post(
        WHERE user_id = $1 AND revoked_at IS NULL`,
       [id],
     );
+    await query('DELETE FROM device_tokens WHERE user_id = $1', [id]);
+    closeEndedConnections(id);
     await writeAudit(req, 'revoke_sessions', id, {
       sessions_revoked: rowCount ?? 0,
     });
@@ -630,6 +633,7 @@ adminRouter.post(
       `UPDATE users SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`,
       [id],
     );
+    closeEndedConnections(id);
     await writeAudit(req, 'soft_delete', id, {});
     res.redirect(`/admin/users/${id}`);
   }),
@@ -671,6 +675,7 @@ adminRouter.post(
     const deleted = await permanentlyDeleteUser(id);
     if (!deleted) return res.status(404).send('User not found.');
 
+    closeEndedConnections(id);
     await writeAudit(req, 'permanent_delete', null, {
       source: 'admin_dashboard',
     });

@@ -31,6 +31,7 @@ export async function verifyPostAccess(postId: string, userId: string) {
                 JOIN follows inbound
                   ON inbound.follower_id = outbound.followee_id
                  AND inbound.followee_id = outbound.follower_id
+                JOIN users author ON author.id = p.user_id AND author.deleted_at IS NULL
                WHERE outbound.follower_id = $2
                  AND outbound.followee_id = p.user_id
             )
@@ -43,16 +44,21 @@ export async function verifyPostAccess(postId: string, userId: string) {
   return posts[0];
 }
 
+export async function canSeePost(postId: string, userId: string): Promise<boolean> {
+  try {
+    await verifyPostAccess(postId, userId);
+    return true;
+  } catch (error) {
+    if (error instanceof AppError && error.statusCode === 404) return false;
+    throw error;
+  }
+}
+
 export async function verifyCommentAccess(commentId: string, userId: string): Promise<void> {
   const { rows } = await query(
     'SELECT post_id FROM comments WHERE id = $1 AND deleted_at IS NULL',
     [commentId],
   );
   if (rows.length === 0) throw new AppError(404, 'Comment not found');
-  try {
-    await verifyPostAccess(rows[0].post_id, userId);
-  } catch (error) {
-    if (error instanceof AppError && error.statusCode === 404) throw new AppError(404, 'Comment not found');
-    throw error;
-  }
+  if (!await canSeePost(rows[0].post_id, userId)) throw new AppError(404, 'Comment not found');
 }

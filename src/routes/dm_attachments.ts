@@ -8,15 +8,17 @@
 // lives in the same DO Spaces bucket as feed media but with a
 // `private` ACL so the CDN can't serve it.
 //
-// Authorization: any authenticated user can request an upload URL
-// or download URL by key. The client embeds the key inside the
-// E2EE message envelope, so only the intended recipient (who can
-// decrypt the envelope) can usefully fetch the blob. Without the
-// per-blob file key, downloaded bytes are opaque ciphertext.
+// Authorization: any authenticated user can request an upload URL.
+// The client embeds the key inside the E2EE message envelope, so the
+// server can't tell which message a blob belongs to. Downloads are
+// limited to the uploader and anyone in a conversation they have
+// written to. Without the per-blob file key, the bytes are opaque.
 
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { asyncHandler } from '../helpers';
+import { assertUploadType } from '../lib/uploadTypes';
+import { uploadLimit } from '../middleware/rateLimit';
 import { AppError } from '../middleware/errorHandler';
 import { config } from '../config';
 import { query } from '../db/pool';
@@ -36,11 +38,10 @@ const isDev = () =>
 // to upload_url, then embeds `key` inside the E2EE message envelope.
 router.post(
   '/upload-url',
+  uploadLimit,
   asyncHandler(async (req: any, res: any) => {
     const { content_type } = req.body;
-    if (!content_type || typeof content_type !== 'string') {
-      throw new AppError(400, 'content_type is required');
-    }
+    assertUploadType(content_type, 'images and videos');
 
     const key = `dm/${uuidv4()}`;
     await query(
@@ -86,6 +87,14 @@ router.get(
       throw new AppError(400, 'invalid attachment id');
     }
     const key = `dm/${id}`;
+    // Blobs from before uploads were recorded have no owner to check.
+    const { rows: [blob] } = await query(
+      `SELECT d.uploaded_by_user_id = $2 OR EXISTS (
+          SELECT 1 FROM conversation_members cm
+          JOIN messages m ON m.conversation_id = cm.conversation_id AND m.sender_id = d.uploaded_by_user_id
+          WHERE cm.user_id = $2) AS allowed
+       FROM dm_attachment_objects d WHERE d.object_key = $1`, [key, req.user!.userId]);
+    if (blob && !blob.allowed) throw new AppError(404, 'Attachment not found');
     let downloadUrl: string;
     if (isDev()) {
       const host = req.get('x-forwarded-host') || req.get('host');

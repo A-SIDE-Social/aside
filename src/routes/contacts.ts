@@ -1,12 +1,34 @@
 import { Router } from 'express';
 import crypto from 'crypto';
-import { query } from '../db/pool';
+import { inTransaction, query } from '../db/pool';
 import { asyncHandler, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { writeLimit } from '../middleware/rateLimit';
 import { SYSTEM_USER_EMAIL } from '../constants';
 
 const router = Router();
+
+const CONTACT_HASH = /^[0-9a-f]{64}$/;
+const MAX_CONTACTS = 5000;
+// A real address book changes slowly. Someone checking a list of strangers
+// needs new entries every time, so those are what we count.
+export const MAX_NEW_CONTACTS_PER_MONTH = 10000;
+
+const saveContacts = (userId: string, contacts: string[]) => inTransaction(async (client) => {
+  await client.query('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [userId]);
+  await client.query('DELETE FROM contact_hashes WHERE user_id = $1 AND NOT phone_hash = ANY($2::text[])',
+    [userId, contacts]);
+  await client.query("DELETE FROM contact_lookups WHERE user_id = $1 AND looked_up_at < now() - INTERVAL '30 days'",
+    [userId]);
+  const { rowCount: added } = await client.query(
+    `INSERT INTO contact_hashes (user_id, phone_hash)
+     SELECT $1, hash FROM unnest($2::text[]) WITH ORDINALITY AS c(hash, position)
+     WHERE NOT EXISTS (SELECT 1 FROM contact_hashes k WHERE k.user_id = $1 AND k.phone_hash = c.hash)
+     ORDER BY position
+     LIMIT GREATEST(0, $3 - (SELECT COALESCE(SUM(l.added), 0) FROM contact_lookups l WHERE l.user_id = $1))`,
+    [userId, contacts, MAX_NEW_CONTACTS_PER_MONTH]);
+  if (added) await client.query('INSERT INTO contact_lookups (user_id, added) VALUES ($1, $2)', [userId, added]);
+});
 
 /**
  * Hash a phone number (E.164 format) using SHA-256.
@@ -35,14 +57,14 @@ router.post(
   writeLimit,
   asyncHandler(async (req: any, res: any) => {
     const userId = req.user!.userId;
-    const { hashes } = req.body;
+    const hashes = req.body?.hashes;
 
     if (!Array.isArray(hashes) || hashes.length === 0) {
       throw new AppError(400, 'hashes array is required');
     }
 
-    // Cap at 5000 contacts per sync to prevent abuse
-    const limitedHashes = hashes.slice(0, 5000);
+    const contacts = [...new Set(hashes.slice(0, MAX_CONTACTS))]
+      .filter((hash): hash is string => typeof hash === 'string' && CONTACT_HASH.test(hash));
 
     // Ensure the current user's own phone_hash is set
     const { rows: currentUser } = await query(
@@ -54,24 +76,7 @@ router.post(
       await query('UPDATE users SET phone_hash = $1 WHERE id = $2', [myHash, userId]);
     }
 
-    // Upsert all contact hashes — delete old ones first, then bulk insert
-    await query('DELETE FROM contact_hashes WHERE user_id = $1', [userId]);
-
-    if (limitedHashes.length > 0) {
-      // Build bulk insert values
-      const values: string[] = [];
-      const params: any[] = [userId];
-      limitedHashes.forEach((hash: string, i: number) => {
-        values.push(`($1, $${i + 2})`);
-        params.push(hash);
-      });
-
-      await query(
-        `INSERT INTO contact_hashes (user_id, phone_hash) VALUES ${values.join(', ')}
-         ON CONFLICT (user_id, phone_hash) DO NOTHING`,
-        params,
-      );
-    }
+    await saveContacts(userId, contacts);
 
     // Find matches: other users whose phone_hash or email_hash
     // appears in our uploaded contacts. `is_mutual` reflects the
