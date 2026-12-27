@@ -42,3 +42,17 @@ export async function verifyPostAccess(postId: string, userId: string) {
   if (posts.length === 0) throw new AppError(404, 'Post not found');
   return posts[0];
 }
+
+export async function verifyCommentAccess(commentId: string, userId: string): Promise<void> {
+  const { rows } = await query(
+    'SELECT post_id FROM comments WHERE id = $1 AND deleted_at IS NULL',
+    [commentId],
+  );
+  if (rows.length === 0) throw new AppError(404, 'Comment not found');
+  try {
+    await verifyPostAccess(rows[0].post_id, userId);
+  } catch (error) {
+    if (error instanceof AppError && error.statusCode === 404) throw new AppError(404, 'Comment not found');
+    throw error;
+  }
+}

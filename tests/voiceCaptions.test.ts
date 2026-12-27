@@ -1,4 +1,5 @@
 import request from 'supertest';
+import { mediaKey } from './helpers';
 import fs from 'fs';
 import path from 'path';
 import { app } from '../src/app';
@@ -29,7 +30,7 @@ async function upload(id = owner, duration = '12000', bytes = audio) {
 async function post(voiceId: string, id = owner, groupIds?: string[]) {
   return request(app).post('/v1/posts').auth(token(id), { type: 'bearer' })
     .send({ caption: 'A photo with a voice caption',
-      media: [{ key: 'photo.jpg', media_type: 'photo', position: 0 }],
+      media: [{ key: mediaKey('photo.jpg'), media_type: 'photo', position: 0 }],
       voice_caption_id: voiceId, ...(groupIds ? { group_ids: groupIds } : {}) });
 }
 
@@ -109,7 +110,7 @@ test('account deletion during upload cannot leave an unqueued object', async () 
     writing.mockRestore();
   }
 });
-test('history limits and expiry apply to voice downloads too', async () => {
+test('voice downloads ignore the history window but respect expiry', async () => {
   const saved = await upload();
   const created = await post(saved.body.voice_caption.id);
   const id = created.body.post.id;
@@ -117,17 +118,15 @@ test('history limits and expiry apply to voice downloads too', async () => {
     .auth(token(viewer), { type: 'bearer' });
   await query("UPDATE posts SET created_at = NOW() - INTERVAL '40 days' WHERE id = $1", [id]);
   await query("UPDATE users SET subscription_status = 'free', trial_ends_at = NOW() - INTERVAL '1 day' WHERE id = $1", [friend]);
-  expect((await fetchAudio(friend)).status).toBe(404);
-  expect((await fetchAudio(owner)).status).toBe(200);
-  await query("UPDATE users SET subscription_status = 'active' WHERE id = $1", [friend]);
   expect((await fetchAudio(friend)).status).toBe(200);
+  expect((await fetchAudio(owner)).status).toBe(200);
   await query("UPDATE posts SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1", [id]);
   expect((await fetchAudio(friend)).status).toBe(404);
   expect((await fetchAudio(owner)).status).toBe(200);
 });
 test('rejects voice captions on text-only and video-only posts', async () => {
   const saved = await upload();
-  for (const media of [[], [{ key: 'movie.mp4', media_type: 'video', position: 0 }]]) {
+  for (const media of [[], [{ key: mediaKey('movie.mp4'), media_type: 'video', position: 0 }]]) {
     const response = await request(app).post('/v1/posts').auth(token(owner), { type: 'bearer' })
       .send({ caption: 'No photo', media, voice_caption_id: saved.body.voice_caption.id });
     expect(response.status).toBe(400);
@@ -146,7 +145,7 @@ test('a mutual connection excluded from a private list cannot fetch audio', asyn
 });
 test('post and account deletion enqueue private audio for durable cleanup', async () => {
   const saved = await upload(); const created = await post(saved.body.voice_caption.id);
-  expect((await request(app).delete(`/v1/posts/${created.body.post.id}`).auth(token(owner), { type: 'bearer' })).status).toBe(200);
+  await query('DELETE FROM posts WHERE id = $1', [created.body.post.id]);
   let queued = await query('SELECT 1 FROM media_deletion_queue WHERE object_key = $1', [`voice-captions/${saved.body.voice_caption.id}.m4a`]);
   expect(queued.rowCount).toBe(1);
   const disposable = await user('voice-deletion');

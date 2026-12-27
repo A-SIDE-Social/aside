@@ -83,3 +83,21 @@ export async function sendOtpEmail(email: string, code: string, purpose: EmailOt
     }
   });
 }
+
+export async function sendMessagingChangedEmail(email: string): Promise<void> {
+  if (config.nodeEnv !== 'production' || !config.postmarkApiToken) return;
+  const { ServerClient } = await import('postmark');
+  await new ServerClient(config.postmarkApiToken, { timeout: 10 }).sendEmail({
+    From: config.otpFromEmail,
+    To: email,
+    Subject: 'A/SIDE messaging was set up again',
+    TextBody: [
+      'Messaging on your A/SIDE account was just set up again.',
+      '',
+      'This is expected if you signed in on a new phone, or signed out and back in.',
+      '',
+      `If this wasn't you, contact ${config.supportEmail}.`,
+    ].join('\n'),
+    MessageStream: 'outbound',
+  });
+}

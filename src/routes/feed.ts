@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { query } from '../db/pool';
-import { asyncHandler, resolvePostMedia, resolveMediaUrl, getUserSubscriptionStatus, parseBeforeCursor } from '../helpers';
+import { asyncHandler, resolvePostMedia, resolveAvatarUrl, resolveMediaUrl, getUserSubscriptionStatus, parseBeforeCursor } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { getPlanLimits, LIMITS } from '../constants';
 import { postAudiencePredicate } from '../lib/postAudience';
@@ -199,7 +199,7 @@ router.get(
       );
       const commentsByPost = new Map<string, any[]>();
       for (const c of recentComments) {
-        if (c.avatar_url) c.avatar_url = resolveMediaUrl(c.avatar_url, req);
+        if (c.avatar_url) c.avatar_url = resolveAvatarUrl(c.avatar_url, req);
         if (!commentsByPost.has(c.post_id)) commentsByPost.set(c.post_id, []);
         commentsByPost.get(c.post_id)!.push(c);
       }
@@ -264,7 +264,7 @@ router.get(
     }
 
     for (const post of posts) {
-      if (post.avatar_url) post.avatar_url = resolveMediaUrl(post.avatar_url, req);
+      if (post.avatar_url) post.avatar_url = resolveAvatarUrl(post.avatar_url, req);
     }
     resolvePostMedia(posts, req);
 

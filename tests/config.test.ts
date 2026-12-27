@@ -75,6 +75,21 @@ describe('config hardening', () => {
     expect(config.cookieSecret).toBe('test-cookie-secret');
   });
 
+  test.each([
+    ['example code', '123456', 1, /DEV_OTP must be six unpredictable digits/],
+    ['repeated digit', '777777', 1, /DEV_OTP must be six unpredictable digits/],
+    ['no expiry', '482915', null, /DEV_OTP_EXPIRES_AT must be a date/],
+    ['expiry too far out', '482915', 90, /DEV_OTP_EXPIRES_AT must be a date/],
+    ['valid code and expiry', '482915', 7, null],
+  ])('production review code with %s', (_name, code, days, error) => {
+    Object.assign(process.env, { NODE_ENV: 'production', DEV_OTP: code, JWT_SECRET: 'strong-a',
+      JWT_REFRESH_SECRET: 'strong-b', COOKIE_SECRET: 'strong-c' });
+    delete process.env.DEV_OTP_EXPIRES_AT;
+    if (days) process.env.DEV_OTP_EXPIRES_AT = new Date(Date.now() + days * 86400000).toISOString();
+    if (error) expect(() => loadConfig()).toThrow(error);
+    else expect(loadConfig().devOtpExpiresAt).toBeGreaterThan(Date.now());
+  });
+
   it('refuses signed media links without storage credentials', () => {
     process.env.MEDIA_SIGNED_URLS = '1';
     delete process.env.S3_ACCESS_KEY;

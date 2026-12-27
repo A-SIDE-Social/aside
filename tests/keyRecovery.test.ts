@@ -1,13 +1,13 @@
 import crypto from 'crypto';
 import request from 'supertest';
-import { app, pool, query, createTestUser, setupTestServer } from './helpers';
+import { app, pool, query, createTestUser, setupTestServer, testIdentity } from './helpers';
 import { performanceRegistry } from '../src/performance';
 
 setupTestServer();
 const b64 = (n: number) => crypto.randomBytes(n).toString('base64');
-const bundle = () => ({
-  identity_key_pub: b64(33),
-  signed_prekey: { id: 1, public: b64(33), signature: b64(64) },
+const bundle = (identity = testIdentity()) => ({
+  identity_key_pub: identity.identity_key_pub,
+  signed_prekey: identity.signedPrekey(1),
   one_time_prekeys: [{id: 1, public: b64(33)}, {id: 2, public: b64(33)}],
   kyber_prekeys: [{id: 1, public: b64(1568), signature: b64(64)}],
 });

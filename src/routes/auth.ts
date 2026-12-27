@@ -4,7 +4,7 @@ import { PoolClient } from 'pg';
 import { query } from '../db/pool';
 import { generateAccessToken, generateRefreshToken } from '../middleware/auth';
 import { authLimit } from '../middleware/rateLimit';
-import { asyncHandler, resolveMediaUrl } from '../helpers';
+import { asyncHandler, presentOwnAccount } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { config } from '../config';
 import { LIMITS, REVENUECAT_ENTITLEMENT, SYSTEM_USER_EMAIL } from '../constants';
@@ -389,19 +389,7 @@ router.post(
     );
     for (const notify of afterCommit) notify();
 
-    // Resolve avatar_url to a full CDN/dev URL before sending. The
-    // resolveUser helper returns the raw DB row where avatar_url is an
-    // S3 key (UUID, no scheme), so the mobile client would try to load
-    // a bare key as a URL and show the initials-fallback avatar. Every
-    // other user-returning endpoint (GET /users/me, PATCH /users/me,
-    // GET /users/:id, by-user, feed) already runs resolveMediaUrl on
-    // avatar_url — this is the only login path that was missing it.
-    // Symptom: fresh install on a second device would show initials
-    // until a force-quit/relaunch, because initialize() then hits
-    // /users/me which resolves correctly.
-    if (user.avatar_url) {
-      user.avatar_url = resolveMediaUrl(user.avatar_url, req);
-    }
+    presentOwnAccount(user, req);
 
     res.json({
       access_token: accessToken,

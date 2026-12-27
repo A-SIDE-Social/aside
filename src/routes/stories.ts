@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { query } from '../db/pool';
+import { getClient, query } from '../db/pool';
 import { writeLimit } from '../middleware/rateLimit';
-import { asyncHandler, resolveMediaUrl } from '../helpers';
+import { asyncHandler, resolveAvatarUrl, resolveMediaUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { config } from '../config';
 import { getPresignedUploadUrl } from '../storage';
+import { assertMediaKey, claimMediaKeys, recordUpload } from '../lib/mediaOwnership';
 
 const router = Router();
 
@@ -38,7 +39,7 @@ router.get(
       // Resolve media URL for dev/prod
       story.media_url = resolveMediaUrl(story.media_url, req);
       if (story.avatar_url) {
-        story.avatar_url = resolveMediaUrl(story.avatar_url, req);
+        story.avatar_url = resolveAvatarUrl(story.avatar_url, req);
       }
 
       if (!grouped.has(story.user_id)) {
@@ -78,6 +79,7 @@ router.post(
     } else {
       upload_url = await getPresignedUploadUrl(key, content_type);
     }
+    await recordUpload(key, req.user!.userId, 'story');
 
     res.json({ upload_url, key });
   }),
@@ -93,15 +95,26 @@ router.post(
 
     if (!key) throw new AppError(400, 'key is required');
     if (!media_type) throw new AppError(400, 'media_type is required');
+    assertMediaKey(key);
 
-    const { rows: stories } = await query(
-      `INSERT INTO stories (user_id, media_url, media_type, expires_at)
-       VALUES ($1, $2, $3, NOW() + INTERVAL '24 hours')
-       RETURNING *`,
-      [userId, key, media_type],
-    );
-
-    const story = stories[0];
+    const client = await getClient();
+    let story: any;
+    try {
+      await client.query('BEGIN');
+      await claimMediaKeys(client, userId, [key]);
+      ({ rows: [story] } = await client.query(
+        `INSERT INTO stories (user_id, media_url, media_type, expires_at)
+         VALUES ($1, $2, $3, NOW() + INTERVAL '24 hours')
+         RETURNING *`,
+        [userId, key, media_type],
+      ));
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
     story.media_url = resolveMediaUrl(story.media_url, req);
 
     res.status(201).json({ story });

@@ -2,13 +2,14 @@ import crypto from 'crypto';
 import request from 'supertest';
 import { app, pool, query, setupTestServer } from './helpers';
 import { config } from '../src/config';
+import { requestEmailOtp } from '../src/services/emailOtp';
 
 const mockSendEmail = jest.fn();
 jest.mock('postmark', () => ({ ServerClient: jest.fn().mockImplementation(() => ({ sendEmail: mockSendEmail })) }));
 setupTestServer();
 
 const original = { nodeEnv: config.nodeEnv, devOtp: config.devOtp,
-  devOtpAllowedEmails: config.devOtpAllowedEmails, postmarkApiToken: config.postmarkApiToken,
+  devOtpAllowedEmails: config.devOtpAllowedEmails, devOtpExpiresAt: config.devOtpExpiresAt, postmarkApiToken: config.postmarkApiToken,
   adminUserIds: config.adminUserIds };
 let email = '';
 let testNumber = 0;
@@ -228,11 +229,33 @@ test('replacement failure rolls back to the previous OTP without sending', async
 test('reviewer bypass is restricted to the production allowlist', async () => {
   config.devOtp = '123456';
   config.devOtpAllowedEmails = [email];
+  config.devOtpExpiresAt = Date.now() + 60_000;
   await requestOtp().expect(200);
   expect(mockSendEmail).not.toHaveBeenCalled();
   expect((await otpRows())[0].code_hash).toBe(hash('123456'));
   await requestOtp('ordinary-user@example.com').expect(200);
   expect(mockSendEmail).toHaveBeenCalledTimes(1);
+});
+
+test('review code expires and is login only', async () => {
+  config.devOtp = '123456';
+  config.devOtpAllowedEmails = [email];
+  config.devOtpExpiresAt = Date.now() + 60_000;
+  await requestEmailOtp(email, 'messaging-device-change');
+  expect(mockSendEmail).toHaveBeenCalledTimes(1);
+  expect((await otpRows())[0].code_hash).not.toBe(hash('123456'));
+  await query('DELETE FROM email_otps');
+  config.devOtpExpiresAt = Date.now() - 1;
+  await requestOtp().expect(200);
+  expect(mockSendEmail).toHaveBeenCalledTimes(2);
+  expect((await otpRows())[0].code_hash).not.toBe(hash('123456'));
+});
+
+test('review address cannot request an admin code', async () => {
+  const { rows } = await query(`INSERT INTO users (username, display_name, email) VALUES ('otp_reviewer', 'Reviewer', $1) RETURNING id`, [email]);
+  Object.assign(config, { adminUserIds: [rows[0].id], devOtp: '123456', devOtpAllowedEmails: [email], devOtpExpiresAt: Date.now() + 60_000 });
+  await request(app).post('/admin/login/request-otp').type('form').send({ email }).expect(200);
+  expect(await otpRows()).toHaveLength(0);
 });
 
 test('admin and mobile requests share the cooldown without exposing admin eligibility', async () => {

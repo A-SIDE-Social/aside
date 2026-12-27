@@ -5,11 +5,17 @@ import { getClient, query } from '../db/pool';
 import { OtpDeliveryError, sendOtpEmail, EmailOtpPurpose } from '../email';
 import { AppError } from '../middleware/errorHandler';
 
+export function usesReviewCode(email: string, now = Date.now()): boolean {
+  return config.nodeEnv === 'production' && !!config.devOtp
+    && config.devOtpAllowedEmails.includes(email)
+    && config.devOtpExpiresAt !== null && now < config.devOtpExpiresAt;
+}
+
 /** Both mobile and admin login share the same per-address code and cooldown. */
 export async function requestEmailOtp(email: string, purpose: EmailOtpPurpose = 'login'): Promise<void> {
   const isDev = config.nodeEnv === 'development' || config.nodeEnv === 'test';
-  // A fixed reviewer code must never apply to arbitrary production addresses.
-  const skipDelivery = !!config.devOtp && (isDev || config.devOtpAllowedEmails.includes(email));
+  // Login only, never device changes.
+  const skipDelivery = !!config.devOtp && (isDev || (purpose === 'login' && usesReviewCode(email)));
   const code = skipDelivery ? config.devOtp : crypto.randomInt(100000, 1000000).toString();
   const codeHash = crypto.createHash('sha256').update(code).digest('hex');
 

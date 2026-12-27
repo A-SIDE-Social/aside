@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { query } from '../db/pool';
 import { writeLimit } from '../middleware/rateLimit';
-import { asyncHandler, isMutualFollow, resolveMediaUrl } from '../helpers';
+import { asyncHandler, isMutualFollow, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { LIMITS } from '../constants';
 
@@ -161,7 +161,7 @@ router.get(
     );
 
     for (const row of rows) {
-      if (row.avatar_url) row.avatar_url = resolveMediaUrl(row.avatar_url, req);
+      if (row.avatar_url) row.avatar_url = resolveAvatarUrl(row.avatar_url, req);
     }
     res.json({ members: rows });
   }),

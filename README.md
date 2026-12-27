@@ -107,7 +107,8 @@ flutter build apk --debug \
 ## Hosted Product Model
 
 Hosted A/SIDE uses annual subscriptions only. Free accounts can see the
-most recent 30 days of feed and message history.
+most recent 30 days of feed and message history. Direct links and
+notifications still open older posts.
 
 - Pro Individual: $20/year for one account.
 - Pro Family: $60/year for the owner plus up to 5 family members.

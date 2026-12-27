@@ -1,4 +1,5 @@
 import request from 'supertest';
+import { mediaKey, testIdentity } from './helpers';
 import http from 'http';
 import crypto from 'crypto';
 import { io as createSocket } from 'socket.io-client';
@@ -9,6 +10,19 @@ import { generateAccessToken } from '../src/middleware/auth';
 import { SYSTEM_USER_EMAIL } from '../src/constants';
 import fs from 'fs';
 import path from 'path';
+
+async function joinFamily(ownerId: string, memberId: string) {
+  const { rows } = await query('INSERT INTO family_groups (owner_id) VALUES ($1) RETURNING id', [ownerId]);
+  await query('UPDATE users SET family_group_id = $1 WHERE id = $2', [rows[0].id, ownerId]);
+  await query(`UPDATE users SET family_group_id = $1, subscription_status = 'active',
+    subscription_plan = 'pro_family' WHERE id = $2`, [rows[0].id, memberId]);
+}
+
+// The API never decrypts, so any bytes will do.
+const sealed = (text: string, envelope_type = 'signal_1to1') => ({
+  ciphertext: Buffer.from(text).toString('base64'), envelope_type,
+  ...(envelope_type === 'signal_group' ? { conversation_epoch: 0 } : {}),
+});
 
 let server: http.Server;
 
@@ -473,10 +487,10 @@ describe('Auth', () => {
         crypto.createHash('sha256').update(email).digest('hex'),
         `u${Math.random().toString(36).slice(2, 18)}`,
         'Avatar Resolve',
-        'abc123-raw-key',
+        'avatar-abc123-raw-key',
       ],
     );
-    expect(uRows[0].avatar_url).toBe('abc123-raw-key');
+    expect(uRows[0].avatar_url).toBe('avatar-abc123-raw-key');
 
     // Request OTP then submit — both hit the verify-otp endpoint.
     await request(app).post('/v1/auth/request-otp').send({ email });
@@ -486,8 +500,8 @@ describe('Auth', () => {
 
     expect(res.status).toBe(200);
     const returnedUrl = res.body.user.avatar_url as string;
-    expect(returnedUrl).not.toBe('abc123-raw-key');
-    expect(returnedUrl).toContain('abc123-raw-key');
+    expect(returnedUrl).not.toBe('avatar-abc123-raw-key');
+    expect(returnedUrl).toContain('avatar-abc123-raw-key');
   });
 
   test('Registration without invite code creates user with no connections', async () => {
@@ -2130,7 +2144,7 @@ describe('Posts & Feed', () => {
       .send({
         caption: 'Hello world!',
         media: [
-          { key: 'photo1.jpg', media_type: 'photo', width: 1080, height: 1920, position: 0 },
+          { key: mediaKey('photo1.jpg'), media_type: 'photo', width: 1080, height: 1920, position: 0 },
         ],
       });
     expect(res.status).toBe(201);
@@ -2145,7 +2159,7 @@ describe('Posts & Feed', () => {
       .send({
         caption: 'Check out this video',
         media: [
-          { key: 'clip.mp4', media_type: 'video', width: 1080, height: 1920, position: 0 },
+          { key: mediaKey('clip.mp4'), media_type: 'video', width: 1080, height: 1920, position: 0 },
         ],
       });
     expect(res.status).toBe(201);
@@ -2160,8 +2174,8 @@ describe('Posts & Feed', () => {
       .send({
         caption: 'Mixed media post',
         media: [
-          { key: 'photo1.jpg', media_type: 'photo', width: 1080, height: 1080, position: 0 },
-          { key: 'clip.mp4', media_type: 'video', width: 1080, height: 1920, position: 1 },
+          { key: mediaKey('photo1.jpg'), media_type: 'photo', width: 1080, height: 1080, position: 0 },
+          { key: mediaKey('clip.mp4'), media_type: 'video', width: 1080, height: 1920, position: 1 },
         ],
       });
     expect(res.status).toBe(201);
@@ -2223,7 +2237,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenB}`)
       .send({
         caption: 'Test post',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     // UserA can view it (mutual follow)
@@ -2242,7 +2256,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Private post',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -2258,7 +2272,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'To delete',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -2280,8 +2294,8 @@ describe('Posts & Feed', () => {
       .send({
         caption: 'Post with comments',
         media: [
-          { key: 'media1.jpg', media_type: 'photo', position: 0 },
-          { key: 'media2.jpg', media_type: 'photo', position: 1 },
+          { key: mediaKey('media1.jpg'), media_type: 'photo', position: 0 },
+          { key: mediaKey('media2.jpg'), media_type: 'photo', position: 1 },
         ],
       });
     const postId = createRes.body.post.id;
@@ -2375,7 +2389,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Photo post',
-        media: [{ key: 'photo.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('photo.jpg'), media_type: 'photo', position: 0 }],
       });
     expect(createRes.status).toBe(201);
     const postId = createRes.body.post.id;
@@ -2400,7 +2414,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Notification cleanup',
-        media: [{ key: 'notif.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('notif.jpg'), media_type: 'photo', position: 0 }],
       });
     const postId = createRes.body.post.id;
 
@@ -2456,7 +2470,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenB}`)
       .send({
         caption: 'Not yours',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -2471,7 +2485,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Original caption',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
     const postId = createRes.body.post.id;
 
@@ -2490,7 +2504,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenB}`)
       .send({
         caption: 'Their post',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const editRes = await request(app)
@@ -2507,7 +2521,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenB}`)
       .send({
         caption: 'First',
-        media: [{ key: 'img1.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img1.jpg'), media_type: 'photo', position: 0 }],
       });
 
     await request(app)
@@ -2515,7 +2529,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenB}`)
       .send({
         caption: 'Second',
-        media: [{ key: 'img2.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img2.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -2538,7 +2552,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${strangerToken}`)
       .send({
         caption: 'Stranger post',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -2555,7 +2569,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenB}`)
       .send({
         caption: 'Cursor test',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -2642,7 +2656,7 @@ describe('Posts & Feed', () => {
       .set('Authorization', `Bearer ${tokenB}`)
       .send({
         caption: 'By user test',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -2679,7 +2693,7 @@ describe('Post Likes', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Like test',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
     postId = postRes.body.post.id;
   });
@@ -2876,7 +2890,7 @@ describe('Auto-hide posts (expires_at)', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Ephemeral post',
-        media: [{ key: 'photo.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('photo.jpg'), media_type: 'photo', position: 0 }],
         hide_after_24h: true,
       });
     expect(res.status).toBe(201);
@@ -2895,7 +2909,7 @@ describe('Auto-hide posts (expires_at)', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Normal post',
-        media: [{ key: 'photo.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('photo.jpg'), media_type: 'photo', position: 0 }],
       });
     expect(res.status).toBe(201);
     expect(res.body.post.expires_at).toBeNull();
@@ -2908,7 +2922,7 @@ describe('Auto-hide posts (expires_at)', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Will expire',
-        media: [{ key: 'photo.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('photo.jpg'), media_type: 'photo', position: 0 }],
         hide_after_24h: true,
       });
     const postId = res.body.post.id;
@@ -2934,7 +2948,7 @@ describe('Auto-hide posts (expires_at)', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'My ephemeral post',
-        media: [{ key: 'photo.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('photo.jpg'), media_type: 'photo', position: 0 }],
         hide_after_24h: true,
       });
     const postId = res.body.post.id;
@@ -2960,7 +2974,7 @@ describe('Auto-hide posts (expires_at)', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Expires soon',
-        media: [{ key: 'photo.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('photo.jpg'), media_type: 'photo', position: 0 }],
         hide_after_24h: true,
       });
     const postId = res.body.post.id;
@@ -2984,7 +2998,7 @@ describe('Auto-hide posts (expires_at)', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Expires soon',
-        media: [{ key: 'photo.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('photo.jpg'), media_type: 'photo', position: 0 }],
         hide_after_24h: true,
       });
     const postId = res.body.post.id;
@@ -3007,7 +3021,7 @@ describe('Auto-hide posts (expires_at)', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Still visible',
-        media: [{ key: 'photo.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('photo.jpg'), media_type: 'photo', position: 0 }],
         hide_after_24h: true,
       });
     const postId = res.body.post.id;
@@ -3050,7 +3064,7 @@ describe('Group-scoped posts', () => {
       .set('Authorization', `Bearer ${ownerToken}`)
       .send({
         caption: 'Secret post',
-        media: [{ key: 'secret.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('secret.jpg'), media_type: 'photo', position: 0 }],
         group_ids: [groupId],
       });
     expect(postRes.status).toBe(201);
@@ -3308,7 +3322,7 @@ describe('Post Reactions', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Reaction test',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
     postId = postRes.body.post.id;
   });
@@ -3471,7 +3485,7 @@ describe('Comments', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'Comment test',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
     postId = postRes.body.post.id;
   });
@@ -3803,7 +3817,7 @@ describe('Comments', () => {
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         caption: 'other post',
-        media: [{ key: 'img2.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img2.jpg'), media_type: 'photo', position: 0 }],
       });
     const otherPostId = otherPost.body.post.id;
 
@@ -4005,7 +4019,7 @@ describe('Stories', () => {
     const res = await request(app)
       .post('/v1/stories')
       .set('Authorization', `Bearer ${token}`)
-      .send({ key: 'story-test.jpg', media_type: 'photo' });
+      .send({ key: mediaKey('story-test.jpg'), media_type: 'photo' });
     expect(res.status).toBe(201);
     expect(res.body.story.expires_at).toBeDefined();
   });
@@ -4018,7 +4032,7 @@ describe('Stories', () => {
     await request(app)
       .post('/v1/stories')
       .set('Authorization', `Bearer ${tokenB}`)
-      .send({ key: 'story-test.jpg', media_type: 'photo' });
+      .send({ key: mediaKey('story-test.jpg'), media_type: 'photo' });
 
     const res = await request(app)
       .get('/v1/stories')
@@ -4032,7 +4046,7 @@ describe('Stories', () => {
     const createRes = await request(app)
       .post('/v1/stories')
       .set('Authorization', `Bearer ${token}`)
-      .send({ key: 'story-test.jpg', media_type: 'photo' });
+      .send({ key: mediaKey('story-test.jpg'), media_type: 'photo' });
 
     const res = await request(app)
       .delete(`/v1/stories/${createRes.body.story.id}`)
@@ -4108,9 +4122,10 @@ describe('Conversations', () => {
     const res = await request(app)
       .post(`/v1/conversations/${convRes.body.conversation.id}/messages`)
       .set('Authorization', `Bearer ${tokenA}`)
-      .send({ body: 'Hello!' });
+      .send(sealed('Hello!'));
     expect(res.status).toBe(201);
-    expect(res.body.message.body).toBe('Hello!');
+    expect(res.body.message.body).toBeNull();
+    expect(res.body.message.ciphertext).toBe(sealed('Hello!').ciphertext);
   });
 
   test('GET /v1/conversations/:id/messages returns messages', async () => {
@@ -4123,12 +4138,12 @@ describe('Conversations', () => {
     await request(app)
       .post(`/v1/conversations/${convId}/messages`)
       .set('Authorization', `Bearer ${tokenA}`)
-      .send({ body: 'Message 1' });
+      .send(sealed('Message 1'));
 
     await request(app)
       .post(`/v1/conversations/${convId}/messages`)
       .set('Authorization', `Bearer ${tokenB}`)
-      .send({ body: 'Message 2' });
+      .send(sealed('Message 2'));
 
     const res = await request(app)
       .get(`/v1/conversations/${convId}/messages`)
@@ -4147,7 +4162,7 @@ describe('Conversations', () => {
     await request(app)
       .post(`/v1/conversations/${convRes.body.conversation.id}/messages`)
       .set('Authorization', `Bearer ${tokenB}`)
-      .send({ body: 'Unread message' });
+      .send(sealed('Unread message'));
 
     const res = await request(app)
       .get('/v1/conversations')
@@ -4170,7 +4185,7 @@ describe('Conversations', () => {
     await request(app)
       .post(`/v1/conversations/${convId}/messages`)
       .set('Authorization', `Bearer ${tokenB}`)
-      .send({ body: 'Read me' });
+      .send(sealed('Read me'));
 
     const res = await request(app)
       .post(`/v1/conversations/${convId}/read`)
@@ -4238,7 +4253,7 @@ describe('Conversations', () => {
     await request(app)
       .post(`/v1/conversations/${convId}/messages`)
       .set('Authorization', `Bearer ${tokenA}`)
-      .send({ body: 'Hey!' });
+      .send(sealed('Hey!'));
 
     // Now it should appear
     const res = await request(app)
@@ -4327,7 +4342,7 @@ describe('Conversations', () => {
     await request(app)
       .post(`/v1/conversations/${group.body.conversation.id}/messages`)
       .set('Authorization', `Bearer ${tokenA}`)
-      .send({ body: 'Hello group' });
+      .send(sealed('Hello group', 'signal_group'));
 
     const res = await request(app)
       .get(`/v1/conversations/${group.body.conversation.id}/messages`)
@@ -4348,7 +4363,7 @@ describe('Conversations', () => {
     await request(app)
       .post(`/v1/conversations/${group.body.conversation.id}/messages`)
       .set('Authorization', `Bearer ${tokenA}`)
-      .send({ body: 'Hi all' });
+      .send(sealed('Hi all', 'signal_group'));
 
     const { rows: bNotifs } = await query(
       `SELECT * FROM notifications WHERE user_id = $1 AND type = 'dm' AND actor_id = $2`,
@@ -4544,7 +4559,7 @@ describe('Conversations', () => {
     await request(app)
       .post(`/v1/conversations/${group.body.conversation.id}/messages`)
       .set('Authorization', `Bearer ${tokenA}`)
-      .send({ body: 'kickoff' });
+      .send(sealed('kickoff', 'signal_group'));
 
     const list = await request(app)
       .get('/v1/conversations')
@@ -4856,7 +4871,7 @@ describe('E2EE message envelope', () => {
       expect(conv.epoch).toBe(0);
     });
 
-    test('is_e2ee defaults to false when omitted', async () => {
+    test('is_e2ee defaults to true when omitted', async () => {
       const alice = await createTestUser();
       const bob = await createTestUser();
       await followBoth(
@@ -4868,7 +4883,7 @@ describe('E2EE message envelope', () => {
         .post('/v1/conversations')
         .set('Authorization', `Bearer ${alice.token}`)
         .send({ user_id: bob.user.id });
-      expect(res.body.conversation.is_e2ee).toBe(false);
+      expect(res.body.conversation.is_e2ee).toBe(true);
     });
 
     test('is_e2ee: true works on group conversations', async () => {
@@ -4973,7 +4988,7 @@ describe('E2EE message envelope', () => {
         .set('Authorization', `Bearer ${alice.token}`)
         .send({ body: 'hi there' });
       expect(res.status).toBe(400);
-      expect(res.body.error).toMatch(/ciphertext/i);
+      expect(res.body.code).toBe('encryption_required');
     });
 
     test('E2EE conv: rejects missing ciphertext', async () => {
@@ -5017,53 +5032,6 @@ describe('E2EE message envelope', () => {
       expect(res.status).toBe(400);
     });
 
-    test('Legacy conv: rejects ciphertext', async () => {
-      const alice = await createTestUser();
-      const bob = await createTestUser();
-      await followBoth(
-        { token: alice.token, id: alice.user.id },
-        { token: bob.token, id: bob.user.id },
-      );
-      const legacyRes = await request(app)
-        .post('/v1/conversations')
-        .set('Authorization', `Bearer ${alice.token}`)
-        .send({ user_id: bob.user.id });
-      const conv = legacyRes.body.conversation;
-      expect(conv.is_e2ee).toBe(false);
-
-      const res = await request(app)
-        .post(`/v1/conversations/${conv.id}/messages`)
-        .set('Authorization', `Bearer ${alice.token}`)
-        .send({
-          ciphertext: rb64(64),
-          envelope_type: 'signal_1to1',
-        });
-      expect(res.status).toBe(400);
-      expect(res.body.error).toMatch(/legacy/i);
-    });
-
-    test('Legacy conv: plaintext path still works (body-only send)', async () => {
-      const alice = await createTestUser();
-      const bob = await createTestUser();
-      await followBoth(
-        { token: alice.token, id: alice.user.id },
-        { token: bob.token, id: bob.user.id },
-      );
-      const legacyRes = await request(app)
-        .post('/v1/conversations')
-        .set('Authorization', `Bearer ${alice.token}`)
-        .send({ user_id: bob.user.id });
-      const conv = legacyRes.body.conversation;
-
-      const res = await request(app)
-        .post(`/v1/conversations/${conv.id}/messages`)
-        .set('Authorization', `Bearer ${alice.token}`)
-        .send({ body: 'hello plaintext' });
-      expect(res.status).toBe(201);
-      expect(res.body.message.body).toBe('hello plaintext');
-      expect(res.body.message.envelope_type).toBe('legacy_plaintext');
-      expect(res.body.message.ciphertext).toBeNull();
-    });
   });
 
   describe('GET /v1/conversations/:id/messages', () => {
@@ -5696,7 +5664,7 @@ describe('Groups', () => {
       .set('Authorization', `Bearer ${friendToken}`)
       .send({
         caption: 'From friend',
-        media: [{ key: 'a.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('a.jpg'), media_type: 'photo', position: 0 }],
       });
 
     await request(app)
@@ -5704,7 +5672,7 @@ describe('Groups', () => {
       .set('Authorization', `Bearer ${otherToken}`)
       .send({
         caption: 'From other',
-        media: [{ key: 'b.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('b.jpg'), media_type: 'photo', position: 0 }],
       });
 
     // Feed filtered by group should only show friend's post
@@ -5739,7 +5707,7 @@ describe('Feed history gate', () => {
       .set('Authorization', `Bearer ${posterToken}`)
       .send({
         caption: 'recent post',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -5794,7 +5762,7 @@ describe('Feed history gate', () => {
       .set('Authorization', `Bearer ${myToken}`)
       .send({
         caption: 'my recent post',
-        media: [{ key: 'recent.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('recent.jpg'), media_type: 'photo', position: 0 }],
       });
 
     // Viewing MY own profile — should see both.
@@ -5827,7 +5795,7 @@ describe('Feed history gate', () => {
       .set('Authorization', `Bearer ${friendToken}`)
       .send({
         caption: 'friend recent post',
-        media: [{ key: 'fr.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('fr.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -5878,7 +5846,7 @@ describe('Feed history gate', () => {
       .set('Authorization', `Bearer ${posterToken}`)
       .send({
         caption: 'recent',
-        media: [{ key: 'img.jpg', media_type: 'photo', position: 0 }],
+        media: [{ key: mediaKey('img.jpg'), media_type: 'photo', position: 0 }],
       });
 
     const res = await request(app)
@@ -5956,7 +5924,7 @@ describe('API contract: all responses use snake_case keys', () => {
     await request(app)
       .post('/v1/posts')
       .set('Authorization', `Bearer ${tokenB}`)
-      .send({ caption: 'contract test', media: [{ key: 'c.jpg', media_type: 'photo', position: 0 }] });
+      .send({ caption: 'contract test', media: [{ key: mediaKey('c.jpg'), media_type: 'photo', position: 0 }] });
 
     const res = await request(app)
       .get('/v1/feed')
@@ -5977,7 +5945,7 @@ describe('API contract: all responses use snake_case keys', () => {
     const res = await request(app)
       .post('/v1/posts')
       .set('Authorization', `Bearer ${token}`)
-      .send({ caption: 'contract', media: [{ key: 'x.jpg', media_type: 'photo', position: 0 }] });
+      .send({ caption: 'contract', media: [{ key: mediaKey('x.jpg'), media_type: 'photo', position: 0 }] });
     expect(res.status).toBe(201);
     const violations = findCamelCaseKeys(res.body);
     expect(violations).toEqual([]);
@@ -6000,7 +5968,7 @@ describe('API contract: all responses use snake_case keys', () => {
     await request(app)
       .post(`/v1/conversations/${convRes.body.conversation.id}/messages`)
       .set('Authorization', `Bearer ${tokenA}`)
-      .send({ body: 'Hello' });
+      .send(sealed('Hello'));
 
     const res = await request(app)
       .get('/v1/conversations')
@@ -6138,8 +6106,7 @@ describe('Devices', () => {
 
 describe('E2EE key registry', () => {
   // Helpers: random bytes of exact length, base64-encoded. The server
-  // doesn't verify the crypto — it just stores bytes — so the tests
-  // can use random garbage of the right shape.
+  // verifies only the signed prekey, so everything else can be random.
   function rb64(n: number): string {
     return crypto.randomBytes(n).toString('base64');
   }
@@ -6153,13 +6120,10 @@ describe('E2EE key registry', () => {
     kyberCount = 3,
     kyberStartId = 1,
   ) {
+    const identity = testIdentity();
     return {
-      identity_key_pub: rb64(33),
-      signed_prekey: {
-        id: 1,
-        public: rb64(33),
-        signature: rb64(64),
-      },
+      identity_key_pub: identity.identity_key_pub,
+      signed_prekey: identity.signedPrekey(1),
       one_time_prekeys: Array.from({ length: otpkCount }, (_, i) => ({
         id: startId + i,
         public: rb64(33),
@@ -6373,12 +6337,13 @@ describe('E2EE key registry', () => {
   describe('POST /v1/devices/keys/rotate-signed', () => {
     test('replaces the signed prekey and sets rotated_at', async () => {
       const { token, user } = await createTestUser();
+      const identity = testIdentity();
       await request(app)
         .post('/v1/devices/keys/upload')
         .set('Authorization', `Bearer ${token}`)
-        .send(makeBundle(2));
+        .send({ ...makeBundle(2), identity_key_pub: identity.identity_key_pub, signed_prekey: identity.signedPrekey(1) });
 
-      const newSpk = { id: 2, public: rb64(33), signature: rb64(64) };
+      const newSpk = identity.signedPrekey(2);
       const res = await request(app)
         .post('/v1/devices/keys/rotate-signed')
         .set('Authorization', `Bearer ${token}`)
@@ -7369,13 +7334,7 @@ describe('Subscription Endpoints', () => {
     await query("UPDATE users SET subscription_plan = 'pro_family' WHERE id = $1", [owner.user.id]);
     const member = await createTestUser();
 
-    // Add member
-    const addRes = await request(app)
-      .post('/v1/subscriptions/family/members')
-      .set('Authorization', `Bearer ${owner.token}`)
-      .send({ user_id: member.user.id });
-    expect(addRes.status).toBe(200);
-    expect(addRes.body.status).toBe('added');
+    await joinFamily(owner.user.id, member.user.id);
 
     // Verify member status
     const { rows: mRows } = await query(
@@ -7410,38 +7369,20 @@ describe('Subscription Endpoints', () => {
     expect(mRows2[0].family_group_id).toBeNull();
   });
 
-  test('Max family members enforced', async () => {
+  test('Adding family members returns 503', async () => {
     const owner = await createTestUser({ subscription_status: 'active' });
     await query("UPDATE users SET subscription_plan = 'pro_family' WHERE id = $1", [owner.user.id]);
+    const target = await createTestUser({ subscription_status: 'active' });
+    await query("UPDATE users SET subscription_plan = 'pro_individual' WHERE id = $1", [target.user.id]);
 
-    // Add 5 members (total 6 including owner)
-    for (let i = 0; i < 5; i++) {
-      const m = await createTestUser();
-      const res = await request(app)
-        .post('/v1/subscriptions/family/members')
-        .set('Authorization', `Bearer ${owner.token}`)
-        .send({ user_id: m.user.id });
-      expect(res.status).toBe(200);
-    }
-
-    // 6th member should fail
-    const extra = await createTestUser();
     const res = await request(app)
       .post('/v1/subscriptions/family/members')
       .set('Authorization', `Bearer ${owner.token}`)
-      .send({ user_id: extra.user.id });
-    expect(res.status).toBe(400);
-  });
-
-  test('Non-owner cannot add family members', async () => {
-    const notOwner = await createTestUser();
-    const target = await createTestUser();
-
-    const res = await request(app)
-      .post('/v1/subscriptions/family/members')
-      .set('Authorization', `Bearer ${notOwner.token}`)
       .send({ user_id: target.user.id });
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('family_additions_paused');
+    const { rows } = await query('SELECT subscription_plan, family_group_id FROM users WHERE id = $1', [target.user.id]);
+    expect(rows[0]).toEqual({ subscription_plan: 'pro_individual', family_group_id: null });
   });
 
   test('Member can leave family voluntarily', async () => {
@@ -7449,11 +7390,7 @@ describe('Subscription Endpoints', () => {
     await query("UPDATE users SET subscription_plan = 'pro_family' WHERE id = $1", [owner.user.id]);
     const member = await createTestUser();
 
-    // Add then leave
-    await request(app)
-      .post('/v1/subscriptions/family/members')
-      .set('Authorization', `Bearer ${owner.token}`)
-      .send({ user_id: member.user.id });
+    await joinFamily(owner.user.id, member.user.id);
 
     const leaveRes = await request(app)
       .post('/v1/subscriptions/family/leave')

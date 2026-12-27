@@ -39,6 +39,13 @@ labels. Do not log request bodies, tickets, credentials, email addresses or
 public/private key material. Existing aggregate failure categories remain
 fixed. Published implementation is not an independent security audit.
 
+## New registrations
+
+Since migration 033, uploads that include `refresh_token` (1.8 and later) set
+`owner_session_id` on first registration too. Older apps leave it null, and the
+account gets an email if the identity changes. The server also checks the
+signed prekey signature, and limits bundle fetches to five per peer per day.
+
 ## Self-hosted upgrade
 
 Apply `032_key_registry_session.sql` before serving this API version. It adds

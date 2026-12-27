@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { query } from '../db/pool';
 
 import { writeLimit } from '../middleware/rateLimit';
-import { asyncHandler, isMutualFollow, resolveMediaUrl } from '../helpers';
+import { asyncHandler, isMutualFollow, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { createConnection, pushConnection } from '../lib/connections';
 import { SYSTEM_USER_EMAIL } from '../constants';
@@ -92,7 +92,7 @@ router.get(
     );
 
     for (const row of rows) {
-      if (row.avatar_url) row.avatar_url = resolveMediaUrl(row.avatar_url, req);
+      if (row.avatar_url) row.avatar_url = resolveAvatarUrl(row.avatar_url, req);
     }
     res.json({ users: rows });
   }),
@@ -128,7 +128,7 @@ router.get(
     );
 
     for (const row of rows) {
-      if (row.avatar_url) row.avatar_url = resolveMediaUrl(row.avatar_url, req);
+      if (row.avatar_url) row.avatar_url = resolveAvatarUrl(row.avatar_url, req);
       row.is_mutual = row.i_follow_them && row.they_follow_me;
     }
     res.json({ users: rows });
@@ -154,7 +154,7 @@ router.get(
     );
 
     for (const row of rows) {
-      if (row.avatar_url) row.avatar_url = resolveMediaUrl(row.avatar_url, req);
+      if (row.avatar_url) row.avatar_url = resolveAvatarUrl(row.avatar_url, req);
     }
     res.json({ users: rows });
   }),
@@ -179,7 +179,7 @@ router.get(
     );
 
     for (const row of rows) {
-      if (row.avatar_url) row.avatar_url = resolveMediaUrl(row.avatar_url, req);
+      if (row.avatar_url) row.avatar_url = resolveAvatarUrl(row.avatar_url, req);
     }
     res.json({ users: rows });
   }),
