@@ -41,6 +41,7 @@ use libsignal_protocol::{
     GenericSignedPreKey,
     IdentityKey,
     IdentityKeyPair,
+    IdentityKeyStore,
     InMemIdentityKeyStore,
     InMemKyberPreKeyStore,
     InMemPreKeyStore,
@@ -103,6 +104,62 @@ fn protocol_address_for(user_id: &str) -> anyhow::Result<ProtocolAddress> {
         user_id.to_string(),
         DeviceId::new(1).map_err(|e| anyhow::anyhow!("invalid device id: {e}"))?,
     ))
+}
+
+/// Loads what we already know about a peer: the saved session, if any, and
+/// the identity key we trust. libsignal rejects any other identity.
+fn seed_peer(
+    address: &ProtocolAddress,
+    session_store: &mut InMemSessionStore,
+    identity_store: &mut InMemIdentityKeyStore,
+    session_serialized: Option<&[u8]>,
+    trusted_identity: &[u8],
+) -> anyhow::Result<()> {
+    let identity = IdentityKey::decode(trusted_identity)
+        .map_err(|e| anyhow::anyhow!("trusted identity decode: {e}"))?;
+    block_on(identity_store.save_identity(address, &identity))
+        .map_err(|e| anyhow::anyhow!("save_identity: {e}"))?;
+    if let Some(bytes) = session_serialized {
+        let record = SessionRecord::deserialize(bytes)
+            .map_err(|e| anyhow::anyhow!("session deserialize: {e}"))?;
+        block_on(session_store.store_session(address, &record))
+            .map_err(|e| anyhow::anyhow!("store_session: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The parts of an opening message that can be read before decrypting it.
+pub struct PrekeyMessageInfo {
+    pub identity_key: Vec<u8>,
+    pub signed_prekey_id: u32,
+    pub one_time_prekey_id: Option<u32>,
+    pub kyber_prekey_id: Option<u32>,
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn prekey_message_info(ciphertext: Vec<u8>) -> anyhow::Result<PrekeyMessageInfo> {
+    let message = PreKeySignalMessage::try_from(ciphertext.as_slice())
+        .map_err(|e| anyhow::anyhow!("PreKeySignalMessage parse: {e}"))?;
+    Ok(PrekeyMessageInfo {
+        identity_key: message.identity_key().serialize().to_vec(),
+        signed_prekey_id: message.signed_pre_key_id().into(),
+        one_time_prekey_id: message.pre_key_id().map(Into::into),
+        kyber_prekey_id: message.kyber_pre_key_id().map(Into::into),
+    })
+}
+
+/// The identity key a saved session was built with, or None if the record
+/// holds no current session.
+#[flutter_rust_bridge::frb(sync)]
+pub fn session_remote_identity(session_serialized: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
+    let record = SessionRecord::deserialize(&session_serialized)
+        .map_err(|e| anyhow::anyhow!("session deserialize: {e}"))?;
+    if record.session_version().is_err() {
+        return Ok(None);
+    }
+    record
+        .remote_identity_key_bytes()
+        .map_err(|e| anyhow::anyhow!("remote identity: {e}"))
 }
 
 /// Constructs an empty InMemSessionStore + InMemIdentityKeyStore
@@ -209,6 +266,7 @@ pub fn encrypt_1to1(
     own_identity_serialized: Vec<u8>,
     own_registration_id: u32,
     session_serialized: Vec<u8>,
+    trusted_identity: Vec<u8>,
     plaintext: Vec<u8>,
 ) -> anyhow::Result<EncryptResult> {
     let remote_address = protocol_address_for(&remote_user_id)?;
@@ -216,10 +274,13 @@ pub fn encrypt_1to1(
     let (mut session_store, mut identity_store) =
         base_stores(&own_identity_serialized, own_registration_id)?;
 
-    let record = SessionRecord::deserialize(&session_serialized)
-        .map_err(|e| anyhow::anyhow!("session deserialize: {e}"))?;
-    block_on(session_store.store_session(&remote_address, &record))
-        .map_err(|e| anyhow::anyhow!("store_session: {e}"))?;
+    seed_peer(
+        &remote_address,
+        &mut session_store,
+        &mut identity_store,
+        Some(&session_serialized),
+        &trusted_identity,
+    )?;
 
     let mut rng = rand::rng();
     let ciphertext = block_on(message_encrypt(
@@ -255,11 +316,10 @@ pub fn encrypt_1to1(
 }
 
 /// Responder-side first-message decrypt. Ciphertext must be a serialized
-/// PreKeySignalMessage. Caller supplies the SignedPreKey + OneTimePreKey
-/// + KyberPreKey records the message will reference — we don't know
-/// which ids it references until libsignal parses it, so Dart passes
-/// every unconsumed record (single-device v1 typically keeps the pool
-/// small enough that this is fine).
+/// PreKeySignalMessage. Caller supplies the records it references, found
+/// with prekey_message_info, and any session it already has with this peer.
+/// libsignal keeps that session's earlier state, so messages still in
+/// flight on it stay readable.
 #[flutter_rust_bridge::frb(sync)]
 #[allow(clippy::too_many_arguments)]
 pub fn decrypt_prekey_1to1(
@@ -267,6 +327,8 @@ pub fn decrypt_prekey_1to1(
     remote_user_id: String,
     own_identity_serialized: Vec<u8>,
     own_registration_id: u32,
+    session_serialized: Option<Vec<u8>>,
+    trusted_identity: Vec<u8>,
     signed_prekey_records_serialized: Vec<Vec<u8>>,
     one_time_prekey_records_serialized: Vec<Vec<u8>>,
     kyber_prekey_records_serialized: Vec<Vec<u8>>,
@@ -276,6 +338,13 @@ pub fn decrypt_prekey_1to1(
     let local_address = protocol_address_for(&own_user_id)?;
     let (mut session_store, mut identity_store) =
         base_stores(&own_identity_serialized, own_registration_id)?;
+    seed_peer(
+        &remote_address,
+        &mut session_store,
+        &mut identity_store,
+        session_serialized.as_deref(),
+        &trusted_identity,
+    )?;
 
     let mut spk_store = InMemSignedPreKeyStore::new();
     for bytes in signed_prekey_records_serialized {
@@ -347,6 +416,7 @@ pub fn decrypt_signal_1to1(
     own_identity_serialized: Vec<u8>,
     own_registration_id: u32,
     session_serialized: Vec<u8>,
+    trusted_identity: Vec<u8>,
     ciphertext: Vec<u8>,
 ) -> anyhow::Result<DecryptResult> {
     let remote_address = protocol_address_for(&remote_user_id)?;
@@ -354,10 +424,13 @@ pub fn decrypt_signal_1to1(
     let (mut session_store, mut identity_store) =
         base_stores(&own_identity_serialized, own_registration_id)?;
 
-    let record = SessionRecord::deserialize(&session_serialized)
-        .map_err(|e| anyhow::anyhow!("session deserialize: {e}"))?;
-    block_on(session_store.store_session(&remote_address, &record))
-        .map_err(|e| anyhow::anyhow!("store_session: {e}"))?;
+    seed_peer(
+        &remote_address,
+        &mut session_store,
+        &mut identity_store,
+        Some(&session_serialized),
+        &trusted_identity,
+    )?;
 
     let msg = SignalMessage::try_from(ciphertext.as_slice())
         .map_err(|e| anyhow::anyhow!("SignalMessage parse: {e}"))?;
@@ -393,95 +466,199 @@ mod tests {
     use super::*;
     use libsignal_protocol::{KeyPair, Timestamp};
 
-    /// Full Alice → Bob round-trip via the FFI entry points: Alice
-    /// initiates a session from Bob's bundle, encrypts a first
-    /// message (PKM), Bob decrypts it. Proves the wrappers work
-    /// end-to-end without needing an on-device build.
-    #[test]
-    fn alice_bob_first_message_round_trip() {
-        let mut rng = rand::rng();
+    struct Person {
+        name: &'static str,
+        identity: IdentityKeyPair,
+        signed: (KeyPair, Vec<u8>),
+        one_time: Vec<PreKeyRecord>,
+        kyber: Vec<KyberPreKeyRecord>,
+    }
 
-        let alice_identity = IdentityKeyPair::generate(&mut rng);
-        let alice_id_bytes = alice_identity.serialize().to_vec();
-        let alice_reg_id = 1u32;
+    impl Person {
+        fn new(name: &'static str) -> Self {
+            let mut rng = rand::rng();
+            let identity = IdentityKeyPair::generate(&mut rng);
+            let pair = KeyPair::generate(&mut rng);
+            let signature = identity
+                .private_key()
+                .calculate_signature(&pair.public_key.serialize(), &mut rng)
+                .unwrap()
+                .to_vec();
+            let one_time = (1..=4u32)
+                .map(|id| PreKeyRecord::new(PreKeyId::from(id), &KeyPair::generate(&mut rng)))
+                .collect();
+            let kyber = (1..=4u32)
+                .map(|id| {
+                    KyberPreKeyRecord::generate(
+                        kem::KeyType::Kyber1024,
+                        KyberPreKeyId::from(id),
+                        identity.private_key(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            Self {
+                name,
+                identity,
+                signed: (pair, signature),
+                one_time,
+                kyber,
+            }
+        }
 
-        let bob_identity = IdentityKeyPair::generate(&mut rng);
-        let bob_id_bytes = bob_identity.serialize().to_vec();
-        let bob_reg_id = 2u32;
+        fn public(&self) -> Vec<u8> {
+            self.identity.identity_key().serialize().to_vec()
+        }
 
-        let bob_spk_pair = KeyPair::generate(&mut rng);
-        let bob_spk_id = 1u32;
-        let bob_spk_sig = bob_identity
-            .private_key()
-            .calculate_signature(&bob_spk_pair.public_key.serialize(), &mut rng)
+        fn start(&self, peer: &Person, key: usize) -> Vec<u8> {
+            initiate_1to1_session(
+                self.name.into(),
+                peer.name.into(),
+                self.identity.serialize().to_vec(),
+                1,
+                2,
+                peer.public(),
+                1,
+                peer.signed.0.public_key.serialize().to_vec(),
+                peer.signed.1.clone(),
+                Some(key as u32 + 1),
+                Some(peer.one_time[key].public_key().unwrap().serialize().to_vec()),
+                key as u32 + 1,
+                peer.kyber[key].public_key().unwrap().serialize().to_vec(),
+                peer.kyber[key].signature().unwrap(),
+            )
             .unwrap()
-            .to_vec();
+        }
 
-        let bob_otpk_pair = KeyPair::generate(&mut rng);
-        let bob_otpk_id = 10u32;
+        fn send(&self, peer: &Person, session: &mut Vec<u8>, text: &str) -> (i32, Vec<u8>) {
+            let out = encrypt_1to1(
+                self.name.into(),
+                peer.name.into(),
+                self.identity.serialize().to_vec(),
+                1,
+                session.clone(),
+                peer.public(),
+                text.as_bytes().to_vec(),
+            )
+            .unwrap();
+            *session = out.updated_session_serialized;
+            (out.message_type, out.ciphertext)
+        }
 
-        let bob_kyber_record = KyberPreKeyRecord::generate(
-            kem::KeyType::Kyber1024,
-            KyberPreKeyId::from(5u32),
-            bob_identity.private_key(),
-        )
-        .unwrap();
-        let bob_kyber_pub = bob_kyber_record.public_key().unwrap().serialize().to_vec();
-        let bob_kyber_sig = bob_kyber_record.signature().unwrap();
+        fn receive(
+            &self,
+            peer: &Person,
+            trusted: Vec<u8>,
+            session: &mut Option<Vec<u8>>,
+            message: &(i32, Vec<u8>),
+        ) -> anyhow::Result<String> {
+            let out = if message.0 == 2 {
+                let spk = SignedPreKeyRecord::new(
+                    SignedPreKeyId::from(1),
+                    Timestamp::from_epoch_millis(0),
+                    &self.signed.0,
+                    &self.signed.1,
+                );
+                decrypt_prekey_1to1(
+                    self.name.into(),
+                    peer.name.into(),
+                    self.identity.serialize().to_vec(),
+                    1,
+                    session.clone(),
+                    trusted,
+                    vec![spk.serialize().unwrap()],
+                    self.one_time.iter().map(|k| k.serialize().unwrap()).collect(),
+                    self.kyber.iter().map(|k| k.serialize().unwrap()).collect(),
+                    message.1.clone(),
+                )?
+            } else {
+                decrypt_signal_1to1(
+                    self.name.into(),
+                    peer.name.into(),
+                    self.identity.serialize().to_vec(),
+                    1,
+                    session.clone().unwrap(),
+                    trusted,
+                    message.1.clone(),
+                )?
+            };
+            *session = Some(out.updated_session_serialized);
+            Ok(String::from_utf8(out.plaintext).unwrap())
+        }
+    }
 
-        let alice_session = initiate_1to1_session(
-            "alice".to_string(),
-            "bob".to_string(),
-            alice_id_bytes.clone(),
-            alice_reg_id,
-            bob_reg_id,
-            bob_identity.identity_key().serialize().to_vec(),
-            bob_spk_id,
-            bob_spk_pair.public_key.serialize().to_vec(),
-            bob_spk_sig.clone(),
-            Some(bob_otpk_id),
-            Some(bob_otpk_pair.public_key.serialize().to_vec()),
-            5u32,
-            bob_kyber_pub,
-            bob_kyber_sig,
-        )
-        .unwrap();
+    #[test]
+    fn first_message_round_trip() {
+        let (alice, bob) = (Person::new("alice"), Person::new("bob"));
+        let mut a = alice.start(&bob, 0);
+        let hello = alice.send(&bob, &mut a, "hello bob!");
+        assert_eq!(hello.0, 2);
 
-        let plaintext = b"hello bob!".to_vec();
-        let encrypted = encrypt_1to1(
-            "alice".to_string(),
-            "bob".to_string(),
-            alice_id_bytes,
-            alice_reg_id,
-            alice_session,
-            plaintext.clone(),
-        )
-        .unwrap();
-        assert_eq!(
-            encrypted.message_type, 2,
-            "first message should be PKM (type 2)"
-        );
+        let info = prekey_message_info(hello.1.clone()).unwrap();
+        assert_eq!(info.identity_key, alice.public());
+        assert_eq!(info.signed_prekey_id, 1);
+        assert_eq!(info.one_time_prekey_id, Some(1));
+        assert_eq!(info.kyber_prekey_id, Some(1));
 
-        let spk_record = SignedPreKeyRecord::new(
-            SignedPreKeyId::from(bob_spk_id),
-            Timestamp::from_epoch_millis(0),
-            &bob_spk_pair,
-            &bob_spk_sig,
-        );
-        let otpk_record = PreKeyRecord::new(PreKeyId::from(bob_otpk_id), &bob_otpk_pair);
+        let mut b = None;
+        assert_eq!(bob.receive(&alice, alice.public(), &mut b, &hello).unwrap(), "hello bob!");
+        assert_eq!(session_remote_identity(b.unwrap()).unwrap(), Some(alice.public()));
+        assert_eq!(session_remote_identity(a).unwrap(), Some(bob.public()));
+    }
 
-        let decrypted = decrypt_prekey_1to1(
-            "bob".to_string(),
-            "alice".to_string(),
-            bob_id_bytes,
-            bob_reg_id,
-            vec![spk_record.serialize().unwrap()],
-            vec![otpk_record.serialize().unwrap()],
-            vec![bob_kyber_record.serialize().unwrap()],
-            encrypted.ciphertext,
-        )
-        .unwrap();
+    #[test]
+    fn a_new_opening_message_keeps_the_saved_session() {
+        let (alice, bob) = (Person::new("alice"), Person::new("bob"));
+        let mut a = alice.start(&bob, 0);
+        let first = alice.send(&bob, &mut a, "one");
+        let delayed = alice.send(&bob, &mut a, "two");
+        let mut b = None;
+        bob.receive(&alice, alice.public(), &mut b, &first).unwrap();
 
-        assert_eq!(decrypted.plaintext, plaintext, "round-trip plaintext match");
+        // Alice starts over with fresh keys while "two" is still in flight.
+        let mut again = alice.start(&bob, 1);
+        let third = alice.send(&bob, &mut again, "three");
+        assert_eq!(bob.receive(&alice, alice.public(), &mut b, &third).unwrap(), "three");
+        assert_eq!(bob.receive(&alice, alice.public(), &mut b, &delayed).unwrap(), "two");
+    }
+
+    #[test]
+    fn both_people_can_open_at_the_same_time() {
+        let (alice, bob) = (Person::new("alice"), Person::new("bob"));
+        let (mut a, mut b) = (alice.start(&bob, 0), bob.start(&alice, 0));
+        let from_a = alice.send(&bob, &mut a, "from alice");
+        let from_b = bob.send(&alice, &mut b, "from bob");
+        let (mut a, mut b) = (Some(a), Some(b));
+        assert_eq!(bob.receive(&alice, alice.public(), &mut b, &from_a).unwrap(), "from alice");
+        assert_eq!(alice.receive(&bob, bob.public(), &mut a, &from_b).unwrap(), "from bob");
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        let reply = alice.send(&bob, &mut a, "still here");
+        let mut b_open = Some(b.clone());
+        assert_eq!(bob.receive(&alice, alice.public(), &mut b_open, &reply).unwrap(), "still here");
+        b = b_open.unwrap();
+        let back = bob.send(&alice, &mut b, "me too");
+        assert_eq!(alice.receive(&bob, bob.public(), &mut Some(a), &back).unwrap(), "me too");
+    }
+
+    #[test]
+    fn another_identity_is_refused_and_changes_nothing() {
+        let (alice, bob, mallory) = (Person::new("alice"), Person::new("bob"), Person::new("alice"));
+        let mut a = alice.start(&bob, 0);
+        let first = alice.send(&bob, &mut a, "one");
+        let mut b = None;
+        bob.receive(&alice, alice.public(), &mut b, &first).unwrap();
+        let saved = b.clone();
+
+        let mut m = mallory.start(&bob, 1);
+        let forged = mallory.send(&bob, &mut m, "it's me, alice");
+        assert!(bob.receive(&alice, alice.public(), &mut b, &forged).is_err());
+        assert_eq!(b, saved);
+
+        // A session made by someone else is refused for sending and receiving.
+        assert!(encrypt_1to1("bob".into(), "alice".into(), bob.identity.serialize().to_vec(), 1,
+            b.clone().unwrap(), mallory.public(), b"hi".to_vec()).is_err());
+        let next = alice.send(&bob, &mut a, "two");
+        assert!(bob.receive(&alice, mallory.public(), &mut b, &next).is_err());
+        assert_eq!(bob.receive(&alice, alice.public(), &mut b, &next).unwrap(), "two");
     }
 }

@@ -13,6 +13,9 @@ PeerKeyBundle peerBundle(PublicKeyBundle value) =>
       'kyber_prekey': value.kyberPreKeys.first.toJson(),
     });
 
+Future<String> identityOf(SignalClient client) async =>
+    base64.encode((await client.currentPublicBundle())!.identityPublic);
+
 void main() {
   final library = Platform.environment['ASIDE_CRYPTO_TEST_LIBRARY'];
   test(
@@ -36,28 +39,38 @@ void main() {
         Uint8List.fromList(utf8.encode('before transfer')));
     expect(
         utf8.decode(await oldPhone.decryptMessageFrom(
-            'moving-user', 'peer', old.messageType, old.ciphertext)),
+            'moving-user', 'peer', old.messageType, old.ciphertext,
+            fetchIdentity: () => identityOf(peer))),
         'before transfer');
     await peerStore.savePlaintext('old-message', 'before transfer');
     const groupId = 'b60b7c7e-4312-4ccc-884f-bf430c94e6a9';
-    final oldSkdm = await peer.ensureOwnGroupSenderKey(
+    final oldKey = await peer.prepareGroupKey(
         ownUserId: 'peer', conversationId: groupId, currentEpoch: 0);
-    expect(oldSkdm, isNotNull);
     var fetches = 0;
-    final changed =
-        await peer.ensureSessionWithPeer('peer', 'moving-user', () async {
-      fetches++;
-      return peerBundle(newBundle);
-    }, fetchIdentity: () async => base64.encode(newBundle.identityPublic));
-    expect(changed?.identityChanged, isTrue);
-    final freshSkdm = await peer.ensureOwnGroupSenderKey(
+    Future<void> openSession() =>
+        peer.ensureSessionWithPeer('peer', 'moving-user', () async {
+          fetches++;
+          return peerBundle(newBundle);
+        }, fetchIdentity: () => identityOf(newPhone));
+    final session = await peerStore.loadSession('moving-user');
+    await expectLater(openSession(), throwsA(isA<PeerIdentityChanged>()));
+    expect(fetches, 0);
+    expect(await peerStore.loadSession('moving-user'), session);
+    expect(
+        (await peerStore.loadPeerIdentityInfo('moving-user'))!.identityPublic,
+        oldBundle.identityPublic);
+    await peer.acceptPeerIdentity('moving-user',
+        fetchIdentity: () => identityOf(newPhone));
+    await openSession();
+    final freshKey = await peer.prepareGroupKey(
         ownUserId: 'peer', conversationId: groupId, currentEpoch: 1);
-    expect(freshSkdm, isNotNull);
-    final wrapped =
-        await peer.encryptMessageFor('peer', 'moving-user', freshSkdm!);
+    expect(freshKey.distribution, isNot(oldKey.distribution));
+    final wrapped = await peer.encryptMessageFor(
+        'peer', 'moving-user', freshKey.distribution);
     final received = await newPhone.decryptMessageFrom(
-        'moving-user', 'peer', wrapped.messageType, wrapped.ciphertext);
-    expect(received, freshSkdm);
+        'moving-user', 'peer', wrapped.messageType, wrapped.ciphertext,
+        fetchIdentity: () => identityOf(peer));
+    expect(received, freshKey.distribution);
     await newPhone.processGroupSenderKeyFrom(
         senderUserId: 'peer', conversationId: groupId, skdmBytes: received);
     final groupCiphertext = await peer.encryptGroupMessage(
@@ -76,14 +89,12 @@ void main() {
     expect((await oldStore.loadIdentityKeyPair())!.publicKey,
         oldBundle.identityPublic);
     // An unchanged identity checks metadata without consuming another bundle.
-    await peer.ensureSessionWithPeer('peer', 'moving-user', () async {
-      fetches++;
-      return peerBundle(newBundle);
-    }, fetchIdentity: () async => base64.encode(newBundle.identityPublic));
+    await openSession();
     expect(fetches, 1);
     await expectLater(
         newPhone.decryptMessageFrom(
-            'moving-user', 'peer', old.messageType, old.ciphertext),
+            'moving-user', 'peer', old.messageType, old.ciphertext,
+            fetchIdentity: () => identityOf(peer)),
         throwsA(anything));
   },
       skip: library == null

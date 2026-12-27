@@ -30,6 +30,8 @@ import 'features/post/post_detail_screen.dart';
 import 'features/contacts/contact_sync_screen.dart';
 import 'features/profile/connections_screen.dart';
 import 'features/profile/profile_screen.dart';
+import 'features/settings/change_email_screen.dart';
+import 'features/settings/delete_account_screen.dart';
 import 'features/settings/edit_profile_name_screen.dart';
 import 'features/settings/notification_preferences_screen.dart';
 import 'features/settings/settings_screen.dart';
@@ -284,6 +286,16 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         parentNavigatorKey: _rootNavigatorKey,
+        path: '/settings/email',
+        builder: (context, state) => _constrained(const ChangeEmailScreen()),
+      ),
+      GoRoute(
+        parentNavigatorKey: _rootNavigatorKey,
+        path: '/settings/delete-account',
+        builder: (context, state) => _constrained(const DeleteAccountScreen()),
+      ),
+      GoRoute(
+        parentNavigatorKey: _rootNavigatorKey,
         path: '/settings/notifications',
         builder: (context, state) =>
             _constrained(const NotificationPreferencesScreen()),
@@ -506,6 +518,7 @@ class _AsideAppState extends ConsumerState<AsideApp>
         // idempotent, and this repairs the silent case where the server
         // deleted our device-token row while the app was not running.
         unawaited(ref.read(authProvider.notifier).reregisterPushToken());
+        unawaited(ref.read(authProvider.notifier).refillPrekeys());
       }
     } else if (state == AppLifecycleState.paused) {
       usage.pauseSession();

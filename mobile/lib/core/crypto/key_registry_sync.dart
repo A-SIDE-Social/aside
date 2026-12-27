@@ -9,6 +9,7 @@
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import '../network/api_service.dart';
 import 'signal_client.dart';
 
@@ -99,13 +100,15 @@ class KeyRegistrySync {
       }
       bundle = await _signal.resumeInitialKeys(otpkCount: otpkCount);
     }
-    Future<void> upload(PublicKeyBundle value) => _api.uploadDeviceKeys({
+    Future<Map<String, dynamic>> upload(PublicKeyBundle value) =>
+        _api.uploadDeviceKeys({
           ...value.toJson(),
           'owner_user_id': ownerUserId,
           'existing_only': legacy,
         });
+    Map<String, dynamic> uploaded;
     try {
-      await upload(bundle);
+      uploaded = await upload(bundle);
     } on DioException catch (error) {
       final data = error.response?.data;
       if (!legacy &&
@@ -121,21 +124,54 @@ class KeyRegistrySync {
             bounds.oneTimeFloor, bounds.kyberFloor);
         _work.pending = null; // Private records remain in secure storage.
         bundle = await _signal.resumeInitialKeys(otpkCount: otpkCount);
-        await upload(bundle);
+        uploaded = await upload(bundle);
       } else if (!legacy &&
           error.response?.statusCode == 400 &&
           data is Map &&
           data['code'] == 'key_bundle_incomplete') {
         bundle = await _signal.resumeInitialKeys(otpkCount: otpkCount);
-        await upload(bundle);
+        uploaded = await upload(bundle);
+      } else if (error.response?.statusCode == 409 &&
+          data is Map &&
+          data['code'] == 'key_bundle_conflict' &&
+          await _claim(ownerUserId, bundle)) {
+        // Same keys, new sign-in. The signature moved the registration here.
+        uploaded = await upload(bundle);
       } else {
         rethrow;
       }
+    }
+    if (uploaded['identity_verified'] == false) {
+      await _claim(ownerUserId, bundle);
     }
     await _signal.setKeyOwner(ownerUserId);
     await _signal.completePrekeyRecovery();
     _work.pending = null; // The full saved bundle was reconciled.
     return !existed;
+  }
+
+  /// Signs a server challenge so the registration belongs to this sign-in.
+  /// False if the server holds a different key or can't be asked right now;
+  /// the next launch tries again.
+  Future<bool> _claim(String ownerUserId, PublicKeyBundle bundle) async {
+    try {
+      final claim = await _api.requestDeviceClaim(
+          ownerUserId: ownerUserId,
+          identityKey: base64.encode(bundle.identityPublic));
+      final signature = await _signal.signDeviceClaim(
+        userId: ownerUserId,
+        registrationId: claim.registrationId,
+        challenge: claim.challenge,
+      );
+      await _api.confirmDeviceClaim(
+          ownerUserId: ownerUserId,
+          challenge: claim.challenge,
+          signature: base64.encode(signature));
+      return true;
+    } catch (_) {
+      debugPrint('Encryption keys could not be claimed for this sign-in');
+      return false;
+    }
   }
 
   /// Only called after the person accepts the device-change warning. The
@@ -183,6 +219,8 @@ class KeyRegistrySync {
         await _signal.completePrekeyRecovery();
         _work.pending = null;
         _work.confirmation = null;
+        final bundle = await _signal.currentPublicBundle();
+        if (bundle != null) await _claim(ownerUserId, bundle);
       });
 
   void cancelMessagingRecovery() {
@@ -203,8 +241,8 @@ class KeyRegistrySync {
   }
 
   /// Tops up the OTPK and Kyber prekey pools if either has dropped
-  /// below its threshold. Uploads the combined batch in a single
-  /// request so a partial replenishment is still transactional on
+  /// below its threshold on the server. Uploads the combined batch in a
+  /// single request so a partial replenishment is still transactional on
   /// the server. Returns (otpks_added, kyber_added).
   Future<({int otpks, int kyber})> replenishIfNeeded({
     int otpkThreshold = SignalClient.defaultOtpkThreshold,
@@ -239,8 +277,14 @@ class KeyRegistrySync {
       throw const KeyRecoveryRequired(
           'Encryption keys must be registered before replenishment');
     }
+    final status = await _api.deviceKeyStatus();
+    if (status['identity_key_pub'] != base64.encode(bundle.identityPublic)) {
+      // Registered by another device. That needs the recovery screen.
+      return (otpks: 0, kyber: 0);
+    }
     final freshOtpks = _work.pending?.otpks ??
         await _signal.replenishOneTimePreKeys(
+          remaining: status['one_time_prekeys_remaining'] as int,
           threshold: otpkThreshold,
           batchSize: otpkBatchSize,
         );
@@ -249,6 +293,7 @@ class KeyRegistrySync {
     _work.pending = (otpks: freshOtpks, kyber: _work.pending?.kyber);
     final freshKyber = _work.pending?.kyber ??
         await _signal.replenishKyberPreKeys(
+          remaining: status['kyber_prekeys_remaining'] as int,
           threshold: kyberThreshold,
           batchSize: kyberBatchSize,
         );
@@ -281,19 +326,20 @@ class KeyRegistrySync {
   }
 
   /// Sign-out cleanup: revoke on server + wipe locally. Safe to call
-  /// even if no keys exist (the server side is idempotent).
-  Future<void> resetKeys() {
+  /// even if no keys exist (the server side is idempotent). Pass [revoke]
+  /// false when the account, and so its registration, is already gone.
+  Future<void> resetKeys({bool revoke = true}) {
     final pending = _work.reset;
     if (pending != null) return pending;
     late final Future<void> operation;
-    operation = _resetKeys().whenComplete(() {
+    operation = _resetKeys(revoke).whenComplete(() {
       if (identical(_work.reset, operation)) _work.reset = null;
     });
     _work.reset = operation;
     return operation;
   }
 
-  Future<void> _resetKeys() async {
+  Future<void> _resetKeys(bool revoke) async {
     // Drain already-started writes before revocation, and block new work while
     // resetting. A late upload must not run after deliberate sign-out cleanup.
     try {
@@ -310,7 +356,7 @@ class KeyRegistrySync {
     // wipe somehow fails partway. Always wipe local keys on a deliberate
     // sign-out even if the best-effort server revocation cannot complete.
     try {
-      await _api.revokeDeviceKeys();
+      if (revoke) await _api.revokeDeviceKeys();
     } finally {
       await _signal.wipeKeys();
       _work.pending = null;

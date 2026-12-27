@@ -6,7 +6,17 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `base_stores`, `protocol_address_for`
+// These functions are ignored because they are not marked as `pub`: `base_stores`, `protocol_address_for`, `seed_peer`
+
+PrekeyMessageInfo prekeyMessageInfo({required List<int> ciphertext}) =>
+    RustLib.instance.api
+        .crateApiSession1To1PrekeyMessageInfo(ciphertext: ciphertext);
+
+/// The identity key a saved session was built with, or None if the record
+/// holds no current session.
+Uint8List? sessionRemoteIdentity({required List<int> sessionSerialized}) =>
+    RustLib.instance.api.crateApiSession1To1SessionRemoteIdentity(
+        sessionSerialized: sessionSerialized);
 
 /// Alice-side session setup: consumes a peer's bundle, produces a
 /// SessionRecord. Call this once per peer when you first establish
@@ -56,6 +66,7 @@ EncryptResult encrypt1To1(
         required List<int> ownIdentitySerialized,
         required int ownRegistrationId,
         required List<int> sessionSerialized,
+        required List<int> trustedIdentity,
         required List<int> plaintext}) =>
     RustLib.instance.api.crateApiSession1To1Encrypt1To1(
         ownUserId: ownUserId,
@@ -63,19 +74,21 @@ EncryptResult encrypt1To1(
         ownIdentitySerialized: ownIdentitySerialized,
         ownRegistrationId: ownRegistrationId,
         sessionSerialized: sessionSerialized,
+        trustedIdentity: trustedIdentity,
         plaintext: plaintext);
 
 /// Responder-side first-message decrypt. Ciphertext must be a serialized
-/// PreKeySignalMessage. Caller supplies the SignedPreKey + OneTimePreKey
-/// + KyberPreKey records the message will reference — we don't know
-/// which ids it references until libsignal parses it, so Dart passes
-/// every unconsumed record (single-device v1 typically keeps the pool
-/// small enough that this is fine).
+/// PreKeySignalMessage. Caller supplies the records it references, found
+/// with prekey_message_info, and any session it already has with this peer.
+/// libsignal keeps that session's earlier state, so messages still in
+/// flight on it stay readable.
 DecryptResult decryptPrekey1To1(
         {required String ownUserId,
         required String remoteUserId,
         required List<int> ownIdentitySerialized,
         required int ownRegistrationId,
+        Uint8List? sessionSerialized,
+        required List<int> trustedIdentity,
         required List<Uint8List> signedPrekeyRecordsSerialized,
         required List<Uint8List> oneTimePrekeyRecordsSerialized,
         required List<Uint8List> kyberPrekeyRecordsSerialized,
@@ -85,6 +98,8 @@ DecryptResult decryptPrekey1To1(
         remoteUserId: remoteUserId,
         ownIdentitySerialized: ownIdentitySerialized,
         ownRegistrationId: ownRegistrationId,
+        sessionSerialized: sessionSerialized,
+        trustedIdentity: trustedIdentity,
         signedPrekeyRecordsSerialized: signedPrekeyRecordsSerialized,
         oneTimePrekeyRecordsSerialized: oneTimePrekeyRecordsSerialized,
         kyberPrekeyRecordsSerialized: kyberPrekeyRecordsSerialized,
@@ -98,6 +113,7 @@ DecryptResult decryptSignal1To1(
         required List<int> ownIdentitySerialized,
         required int ownRegistrationId,
         required List<int> sessionSerialized,
+        required List<int> trustedIdentity,
         required List<int> ciphertext}) =>
     RustLib.instance.api.crateApiSession1To1DecryptSignal1To1(
         ownUserId: ownUserId,
@@ -105,6 +121,7 @@ DecryptResult decryptSignal1To1(
         ownIdentitySerialized: ownIdentitySerialized,
         ownRegistrationId: ownRegistrationId,
         sessionSerialized: sessionSerialized,
+        trustedIdentity: trustedIdentity,
         ciphertext: ciphertext);
 
 /// Dart-facing result of decrypt_*.
@@ -182,4 +199,36 @@ class EncryptResult {
           updatedSessionSerialized == other.updatedSessionSerialized &&
           ciphertext == other.ciphertext &&
           messageType == other.messageType;
+}
+
+/// The parts of an opening message that can be read before decrypting it.
+class PrekeyMessageInfo {
+  final Uint8List identityKey;
+  final int signedPrekeyId;
+  final int? oneTimePrekeyId;
+  final int? kyberPrekeyId;
+
+  const PrekeyMessageInfo({
+    required this.identityKey,
+    required this.signedPrekeyId,
+    this.oneTimePrekeyId,
+    this.kyberPrekeyId,
+  });
+
+  @override
+  int get hashCode =>
+      identityKey.hashCode ^
+      signedPrekeyId.hashCode ^
+      oneTimePrekeyId.hashCode ^
+      kyberPrekeyId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PrekeyMessageInfo &&
+          runtimeType == other.runtimeType &&
+          identityKey == other.identityKey &&
+          signedPrekeyId == other.signedPrekeyId &&
+          oneTimePrekeyId == other.oneTimePrekeyId &&
+          kyberPrekeyId == other.kyberPrekeyId;
 }

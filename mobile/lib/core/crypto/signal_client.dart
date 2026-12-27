@@ -12,6 +12,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../../src/rust/api/identity.dart';
+import '../../src/rust/api/identity.dart' as rust_identity;
 import '../../src/rust/api/prekeys.dart';
 import '../../src/rust/api/session_1to1.dart';
 import '../../src/rust/api/session_group.dart';
@@ -135,30 +136,31 @@ class EncryptedMessage {
   const EncryptedMessage({required this.messageType, required this.ciphertext});
 }
 
-/// Result of [SignalClient.startSessionWithPeer]. Callers use these
-/// flags for security counters — e.g. recording when a peer's
-/// long-term identity key has rolled
-/// between sessions (reinstalled, new device, or — worst case — a
-/// server-mediated MITM).
-class StartSessionOutcome {
-  /// True iff we had a peer identity on file and the new bundle's
-  /// identity public key differs from it. Triggers the TOFU banner
-  /// (already handled by SignalClient internally) AND is worth
-  /// reporting as a counter so we can spot patterns.
-  final bool identityChanged;
-
-  /// True iff this is the first time we've established a session
-  /// with this peer (no prior identity stored). Separate from
-  /// `identityChanged` so telemetry can distinguish "user just
-  /// started a new conversation" from "existing conversation,
-  /// peer's key rolled".
-  final bool firstContact;
-
-  const StartSessionOutcome({
-    required this.identityChanged,
-    required this.firstContact,
-  });
+/// This person now uses a different key. Nothing was sent or read. Ask before
+/// calling [SignalClient.acceptPeerIdentity].
+class PeerIdentityChanged implements Exception {
+  final String peerUserId;
+  const PeerIdentityChanged(this.peerUserId);
+  @override
+  String toString() => 'The other person’s messaging setup changed';
 }
+
+/// We couldn't check a new contact's key. Nothing was used up; try again.
+class PeerIdentityUnavailable implements Exception {
+  const PeerIdentityUnavailable();
+  @override
+  String toString() => 'Couldn’t check the other person’s messaging setup';
+}
+
+/// The message was made with a key that isn't registered to its sender.
+class PeerIdentityMismatch implements Exception {
+  const PeerIdentityMismatch();
+  @override
+  String toString() => 'This message doesn’t match its sender’s setup';
+}
+
+/// Looks up the key a person has registered, as base64.
+typedef FetchIdentity = Future<String> Function();
 
 /// A Kyber prekey's public half + signature. The signature is the
 /// identity's Ed25519 signature over the Kyber public-key bytes, so
@@ -216,6 +218,9 @@ class SignalClient {
         .where((id) => id > floor)
         .toList();
   }
+
+  static List<int> _newest(List<int> ids, int count) =>
+      ids.length <= count ? ids : ids.sublist(ids.length - count);
 
   Future<bool> prekeyRecoveryPending() async =>
       (await _storage.loadPrekeyRecovery())?.pending ?? false;
@@ -321,7 +326,7 @@ class SignalClient {
   static const defaultKyberBatch = 20;
 
   /// Threshold for Kyber replenishment.
-  static const defaultKyberThreshold = 5;
+  static const defaultKyberThreshold = 10;
 
   /// Loads the Rust dynamic library. Idempotent — flutter_rust_bridge
   /// 2.x throws if `RustLib.init()` is called twice, so we catch that
@@ -409,16 +414,16 @@ class SignalClient {
     final spk = await _storage.loadSignedPreKey();
     if (identity == null || spk == null) return null;
 
-    final otpkIds = await _uploadableOneTimeIds();
+    // Refills can leave more than one batch here. The newest covers anything
+    // that was generated but never uploaded.
     final otpks = <OneTimePreKey>[];
-    for (final id in otpkIds) {
+    for (final id in _newest(await _uploadableOneTimeIds(), defaultOtpkBatch)) {
       final otpk = await _storage.loadOneTimePreKey(id);
       if (otpk != null) otpks.add(otpk);
     }
 
-    final kpkIds = await _uploadableKyberIds();
     final kpks = <KyberPreKey>[];
-    for (final id in kpkIds) {
+    for (final id in _newest(await _uploadableKyberIds(), defaultKyberBatch)) {
       final kpk = await _storage.loadKyberPreKey(id);
       if (kpk != null) kpks.add(kpk);
     }
@@ -462,14 +467,16 @@ class SignalClient {
   /// [threshold]. Returns the newly generated public halves for
   /// upload; returns an empty list if the inventory is already above
   /// threshold. Safe to call on every foreground — cheap no-op when
-  /// not needed.
+  /// not needed. [remaining] is how many the server can still hand out. Keys
+  /// it gave to someone who never wrote are gone there but still saved here.
   Future<List<PublicOneTimePreKey>> replenishOneTimePreKeys({
+    int? remaining,
     int threshold = defaultOtpkThreshold,
     int batchSize = defaultOtpkBatch,
   }) async {
     await initialize();
-    final existingIds = await _uploadableOneTimeIds();
-    if (existingIds.length >= threshold) return const [];
+    remaining ??= (await _uploadableOneTimeIds()).length;
+    if (remaining >= threshold) return const [];
 
     final startId = await _storage.reserveOneTimePreKeyIds(batchSize,
         minimumLastId:
@@ -499,12 +506,13 @@ class SignalClient {
   /// count falls below [threshold], persist locally, return the
   /// public halves for server upload.
   Future<List<PublicKyberPreKey>> replenishKyberPreKeys({
+    int? remaining,
     int threshold = defaultKyberThreshold,
     int batchSize = defaultKyberBatch,
   }) async {
     await initialize();
-    final existingIds = await _uploadableKyberIds();
-    if (existingIds.length >= threshold) return const [];
+    remaining ??= (await _uploadableKyberIds()).length;
+    if (remaining >= threshold) return const [];
 
     final identity = await _storage.loadIdentityKeyPair();
     if (identity == null) {
@@ -537,6 +545,30 @@ class SignalClient {
     await _storage.deleteKyberPreKey(id);
   }
 
+  /// Signs a server challenge with this device's identity key.
+  Future<Uint8List> signDeviceClaim({
+    required String userId,
+    required String registrationId,
+    required String challenge,
+  }) async {
+    await initialize();
+    final identity = await _requireIdentity();
+    return rust_identity.signDeviceClaim(
+      identitySerialized: identity.serialized,
+      userId: userId,
+      registrationId: registrationId,
+      challenge: challenge,
+    );
+  }
+
+  Future<IdentityKeypair> _requireIdentity() async {
+    final identity = await _storage.loadIdentityKeyPair();
+    if (identity == null) {
+      throw StateError('no identity key; call generateInitialKeys() first');
+    }
+    return identity;
+  }
+
   /// Wipes all E2EE material on sign-out. Next sign-in generates a
   /// fresh identity — which is equivalent to "this is a new device"
   /// from the Signal Protocol's perspective.
@@ -560,30 +592,30 @@ class SignalClient {
     return s != null;
   }
 
-  Future<T> _withPeerSessionLock<T>(
-    String peerUserId,
-    Future<T> Function() action,
-  ) {
-    final previous = _sessionTails[peerUserId] ?? Future<void>.value();
-    final run = previous.catchError((_) {}).then((_) => action());
+  /// Runs one action at a time per [key], after finishing any interrupted
+  /// save it might otherwise build on.
+  Future<T> _locked<T>(String key, Future<T> Function() action) {
+    final previous = _sessionTails[key] ?? Future<void>.value();
+    final run = previous.catchError((_) {}).then((_) async {
+      await _storage.recover();
+      return action();
+    });
     final tail = run.then<void>((_) {}, onError: (_, __) {});
-    _sessionTails[peerUserId] = tail;
+    _sessionTails[key] = tail;
     return run.whenComplete(() {
-      if (identical(_sessionTails[peerUserId], tail)) {
-        _sessionTails.remove(peerUserId);
-      }
+      if (identical(_sessionTails[key], tail)) _sessionTails.remove(key);
     });
   }
+
+  static String _groupLock(String conversationId, String senderUserId) =>
+      '$conversationId:$senderUserId';
 
   /// Derives our registration id from the stored identity public key.
   /// Deterministic — same algorithm in Rust — so peers can compute
   /// each other's registration id from identity_key_pub without it
   /// being on the wire.
   Future<int> ownRegistrationId() async {
-    final identity = await _storage.loadIdentityKeyPair();
-    if (identity == null) {
-      throw StateError('no identity key; call generateInitialKeys() first');
-    }
+    final identity = await _requireIdentity();
     return deriveRegistrationId(identityPublicKey: identity.publicKey);
   }
 
@@ -591,76 +623,82 @@ class SignalClient {
   /// `GET /v1/users/:id/keybundle`), builds a Double Ratchet session
   /// via X3DH, and persists it. After this returns, the caller can
   /// [encryptMessageFor] this peer.
-  ///
-  /// Returns a [StartSessionOutcome] describing whether this was a
-  /// first contact or whether the peer's identity key had changed
-  /// since we last talked — callers use it for telemetry. (Identity-
-  /// change UI banner is already handled internally here via the
-  /// stored `PeerIdentityInfo.changedAt` timestamp.)
-  Future<StartSessionOutcome> startSessionWithPeer(
+  Future<void> startSessionWithPeer(
     String ownUserId,
     String peerUserId,
     PeerKeyBundle bundle,
   ) async {
     await initialize();
-    return _withPeerSessionLock(
-      peerUserId,
-      () => _startSessionWithPeerUnlocked(ownUserId, peerUserId, bundle),
-    );
-  }
-
-  /// Atomically checks for an existing session and, only if absent,
-  /// fetches a fresh bundle and starts one. This closes the race where
-  /// two sends could both observe "no session", consume two server
-  /// bundles, then overwrite each other's local SessionRecord.
-  Future<StartSessionOutcome?> ensureSessionWithPeer(
-    String ownUserId,
-    String peerUserId,
-    Future<PeerKeyBundle> Function() fetchBundle, {
-    Future<String> Function()? fetchIdentity,
-  }) async {
-    await initialize();
-    return _withPeerSessionLock(peerUserId, () async {
-      final existing = await _storage.loadSession(peerUserId);
-      if (existing != null) {
-        if (fetchIdentity == null) return null;
-        final current = base64.decode(await fetchIdentity());
-        if (current.length != 33) {
-          throw const FormatException('Invalid public identity');
-        }
-        final pinned = await _storage.loadPeerIdentityInfo(peerUserId);
-        if (pinned != null && _bytesEqual(pinned.identityPublic, current)) {
-          return null;
-        }
+    return _locked(peerUserId, () async {
+      final known = await _storage.loadPeerIdentityInfo(peerUserId);
+      if (known != null &&
+          !_bytesEqual(known.identityPublic, bundle.identityPublic)) {
+        throw PeerIdentityChanged(peerUserId);
       }
-      final bundle = await fetchBundle();
-      return _startSessionWithPeerUnlocked(ownUserId, peerUserId, bundle);
+      await _startSession(ownUserId, peerUserId, bundle, known);
     });
   }
 
-  Future<StartSessionOutcome> _startSessionWithPeerUnlocked(
+  /// Makes sure there is a session with this peer's registered key, fetching
+  /// a bundle only when one is needed. The check and setup happen together,
+  /// so two sends can't each use up a bundle.
+  ///
+  /// Throws [PeerIdentityChanged] if the peer registered a different key from
+  /// the one we trust. Nothing saved changes until the person accepts it.
+  Future<void> ensureSessionWithPeer(
+    String ownUserId,
+    String peerUserId,
+    Future<PeerKeyBundle> Function() fetchBundle, {
+    required FetchIdentity fetchIdentity,
+  }) async {
+    await initialize();
+    return _locked(peerUserId, () async {
+      final registered = _decodeIdentity(await fetchIdentity());
+      final session = await _storage.loadSession(peerUserId);
+      final sessionKey = session == null
+          ? null
+          : sessionRemoteIdentity(sessionSerialized: session);
+      var known = await _storage.loadPeerIdentityInfo(peerUserId);
+
+      // Older versions could save a session without recording whose it was.
+      if (known == null && sessionKey != null) {
+        known = PeerIdentityInfo(identityPublic: sessionKey);
+        await _storage.savePeerIdentityInfo(peerUserId, known);
+      }
+      if (known != null && !_bytesEqual(known.identityPublic, registered)) {
+        await _storage.savePeerIdentityInfo(
+            peerUserId, known.withPending(registered));
+        throw PeerIdentityChanged(peerUserId);
+      }
+      if (known != null && known.needsConfirmation) {
+        known = known.withPending(null);
+        await _storage.savePeerIdentityInfo(peerUserId, known);
+      }
+      if (sessionKey != null && _bytesEqual(sessionKey, registered)) return;
+
+      final bundle = await fetchBundle();
+      if (!_bytesEqual(bundle.identityPublic, registered)) {
+        throw const PeerIdentityUnavailable();
+      }
+      await _startSession(ownUserId, peerUserId, bundle, known);
+    });
+  }
+
+  Future<void> _startSession(
     String ownUserId,
     String peerUserId,
     PeerKeyBundle bundle,
+    PeerIdentityInfo? known,
   ) async {
-    final identity = await _storage.loadIdentityKeyPair();
-    if (identity == null) {
-      throw StateError('no identity key; call generateInitialKeys() first');
-    }
-
-    final ownRegId = deriveRegistrationId(
-      identityPublicKey: identity.publicKey,
-    );
-    final peerRegId = deriveRegistrationId(
-      identityPublicKey: bundle.identityPublic,
-    );
-
+    final identity = await _requireIdentity();
     final sessionBytes = initiate1To1Session(
       ownUserId: ownUserId,
       remoteUserId: peerUserId,
       ownIdentitySerialized: identity.serialized,
-      ownRegistrationId: ownRegId,
-      peerRegistrationId: peerRegId,
+      ownRegistrationId:
+          deriveRegistrationId(identityPublicKey: identity.publicKey),
+      peerRegistrationId:
+          deriveRegistrationId(identityPublicKey: bundle.identityPublic),
       peerIdentityPub: bundle.identityPublic,
       peerSignedPrekeyId: bundle.signedPreKeyId,
       peerSignedPrekeyPub: bundle.signedPreKeyPublic,
@@ -671,37 +709,72 @@ class SignalClient {
       peerKyberPrekeyPub: bundle.kyberPreKeyPublic,
       peerKyberPrekeySig: bundle.kyberPreKeySignature,
     );
-    await _storage.saveSession(peerUserId, sessionBytes);
+    await _storage.apply(CryptoUpdate(
+      peerUserId: peerUserId,
+      session: sessionBytes,
+      identity: known == null
+          ? PeerIdentityInfo(identityPublic: bundle.identityPublic)
+          : null,
+    ));
+  }
 
-    // TOFU identity pinning — compare bundle identity vs what we had
-    // on file. First time: record it silently. Later change: stamp
-    // changed_at so the UI can raise a banner. We don't gate the
-    // session setup on this; Signal's practice is to complete the
-    // session + alert the user so they can decide.
-    final prior = await _storage.loadPeerIdentityInfo(peerUserId);
-    bool identityChanged = false;
-    final firstContact = prior == null;
-    if (prior == null) {
-      await _storage.savePeerIdentityInfo(
-        peerUserId,
-        PeerIdentityInfo(identityPublic: bundle.identityPublic),
-      );
-    } else if (!_bytesEqual(prior.identityPublic, bundle.identityPublic)) {
-      identityChanged = true;
-      await _storage.savePeerIdentityInfo(
-        peerUserId,
-        prior.copyWith(
-          identityPublic: bundle.identityPublic,
-          changedAt: DateTime.now(),
-          // Leave dismissedAt unchanged so a fresh change raises the
-          // banner even if the user dismissed a previous one.
-        ),
-      );
+  /// Trusts the key this peer has registered now. Call only after the person
+  /// agreed to it. A session made with the previous key is dropped.
+  Future<void> acceptPeerIdentity(
+    String peerUserId, {
+    required FetchIdentity fetchIdentity,
+  }) async {
+    await initialize();
+    return _locked(peerUserId, () async {
+      final registered = _decodeIdentity(await fetchIdentity());
+      final known = await _storage.loadPeerIdentityInfo(peerUserId);
+      final session = await _storage.loadSession(peerUserId);
+      final sessionKey = session == null
+          ? null
+          : sessionRemoteIdentity(sessionSerialized: session);
+      final now = DateTime.now();
+      await _storage.apply(CryptoUpdate(
+        peerUserId: peerUserId,
+        dropSession: session != null &&
+            (sessionKey == null || !_bytesEqual(sessionKey, registered)),
+        identity: known != null && _bytesEqual(known.identityPublic, registered)
+            ? known.withPending(null)
+            : PeerIdentityInfo(
+                identityPublic: registered, changedAt: now, dismissedAt: now),
+      ));
+    });
+  }
+
+  static Uint8List _decodeIdentity(String value) {
+    final bytes = base64.decode(value);
+    if (bytes.length != 33) {
+      throw const FormatException('Invalid public identity');
     }
-    return StartSessionOutcome(
-      identityChanged: identityChanged,
-      firstContact: firstContact,
-    );
+    return bytes;
+  }
+
+  /// Checks the key a message or saved session [presents] against the one we
+  /// trust. A first contact is checked with the server before it's trusted.
+  Future<({Uint8List identity, bool isNew})> _checkIdentity(
+    String peerUserId,
+    Uint8List presents,
+    FetchIdentity fetchIdentity,
+  ) async {
+    final known = await _storage.loadPeerIdentityInfo(peerUserId);
+    if (known != null && _bytesEqual(known.identityPublic, presents)) {
+      return (identity: presents, isNew: false);
+    }
+    final Uint8List registered;
+    try {
+      registered = _decodeIdentity(await fetchIdentity());
+    } catch (_) {
+      throw const PeerIdentityUnavailable();
+    }
+    if (!_bytesEqual(registered, presents)) throw const PeerIdentityMismatch();
+    if (known == null) return (identity: presents, isNew: true);
+    await _storage.savePeerIdentityInfo(
+        peerUserId, known.withPending(presents));
+    throw PeerIdentityChanged(peerUserId);
   }
 
   /// Marks the peer's most recent identity change as acknowledged so
@@ -731,7 +804,7 @@ class SignalClient {
 
   /// Encrypts `plaintext` for [peerUserId] using the stored session.
   /// Throws [StateError] if no session exists — caller should
-  /// [startSessionWithPeer] first.
+  /// [ensureSessionWithPeer] first.
   ///
   /// The session record is updated (Double Ratchet advances on every
   /// message) and persisted before returning.
@@ -741,25 +814,23 @@ class SignalClient {
     Uint8List plaintext,
   ) async {
     await initialize();
-    return _withPeerSessionLock(peerUserId, () async {
-      final identity = await _storage.loadIdentityKeyPair();
-      if (identity == null) {
-        throw StateError('no identity key; call generateInitialKeys() first');
-      }
+    return _locked(peerUserId, () async {
+      final identity = await _requireIdentity();
       final session = await _storage.loadSession(peerUserId);
-      if (session == null) {
+      final known = await _storage.loadPeerIdentityInfo(peerUserId);
+      if (session == null || known == null) {
         throw StateError(
-          'no session with $peerUserId; call startSessionWithPeer() first',
+          'no session with $peerUserId; call ensureSessionWithPeer() first',
         );
       }
-      final regId = deriveRegistrationId(identityPublicKey: identity.publicKey);
-
       final result = encrypt1To1(
         ownUserId: ownUserId,
         remoteUserId: peerUserId,
         ownIdentitySerialized: identity.serialized,
-        ownRegistrationId: regId,
+        ownRegistrationId:
+            deriveRegistrationId(identityPublicKey: identity.publicKey),
         sessionSerialized: session,
+        trustedIdentity: known.identityPublic,
         plaintext: plaintext,
       );
       await _storage.saveSession(peerUserId, result.updatedSessionSerialized);
@@ -770,87 +841,101 @@ class SignalClient {
     });
   }
 
-  /// Decrypts a message from [peerUserId]. Dispatches by message
-  /// type: type 2 = PreKeySignalMessage (session is created on
-  /// our side as a side effect), type 3 = SignalMessage (session
-  /// must already exist). Session state is persisted on success.
+  /// Decrypts a message from [peerUserId]. Type 2 opens or re-opens a
+  /// session; type 3 continues one that must already exist.
+  ///
+  /// The new session, a first contact's key, the used prekeys and the text
+  /// (under [messageId]) are saved together. A message can only be decrypted
+  /// once, so losing any of them would lose the message.
+  ///
+  /// Throws [PeerIdentityUnavailable], [PeerIdentityChanged] or
+  /// [PeerIdentityMismatch] without using anything up.
   Future<Uint8List> decryptMessageFrom(
     String ownUserId,
     String peerUserId,
     int messageType,
-    Uint8List ciphertext,
-  ) async {
+    Uint8List ciphertext, {
+    required FetchIdentity fetchIdentity,
+    String? messageId,
+  }) async {
     await initialize();
-    return _withPeerSessionLock(peerUserId, () async {
-      final identity = await _storage.loadIdentityKeyPair();
-      if (identity == null) {
-        throw StateError('no identity key; call generateInitialKeys() first');
-      }
-      final regId = deriveRegistrationId(identityPublicKey: identity.publicKey);
+    return _locked(peerUserId, () async {
+      final saved =
+          messageId == null ? null : await _storage.loadPlaintext(messageId);
+      if (saved != null) return Uint8List.fromList(utf8.encode(saved));
 
+      final own = await _requireIdentity();
+      final ownRegistrationId =
+          deriveRegistrationId(identityPublicKey: own.publicKey);
+      final session = await _storage.loadSession(peerUserId);
+      final sessionKey = session == null
+          ? null
+          : sessionRemoteIdentity(sessionSerialized: session);
+
+      final DecryptResult result;
+      final ({Uint8List identity, bool isNew}) checked;
       if (messageType == 2) {
-        // PreKey path — first message from this peer. We need to hand
-        // libsignal our SignedPreKey, all unconsumed OTPKs, and all
-        // unconsumed Kyber prekeys so it can pick the right ones the
-        // incoming PKM references.
+        final info = prekeyMessageInfo(ciphertext: ciphertext);
+        checked =
+            await _checkIdentity(peerUserId, info.identityKey, fetchIdentity);
         final spk = await _storage.loadSignedPreKey();
         if (spk == null) {
           throw StateError('no signed prekey; call generateInitialKeys()');
         }
-
-        final otpkIds = await _storage.listOneTimePreKeyIds();
-        final otpkRecords = <Uint8List>[];
-        for (final id in otpkIds) {
-          final r = await _storage.loadOneTimePreKey(id);
-          if (r != null) otpkRecords.add(r.serialized);
-        }
-
-        final kpkIds = await _storage.listKyberPreKeyIds();
-        final kpkRecords = <Uint8List>[];
-        for (final id in kpkIds) {
-          final r = await _storage.loadKyberPreKey(id);
-          if (r != null) kpkRecords.add(r.serialized);
-        }
-
-        final result = decryptPrekey1To1(
+        final oneTimeId = info.oneTimePrekeyId;
+        final oneTime = oneTimeId == null
+            ? null
+            : await _storage.loadOneTimePreKey(oneTimeId);
+        final kyberId = info.kyberPrekeyId;
+        final kyber =
+            kyberId == null ? null : await _storage.loadKyberPreKey(kyberId);
+        result = decryptPrekey1To1(
           ownUserId: ownUserId,
           remoteUserId: peerUserId,
-          ownIdentitySerialized: identity.serialized,
-          ownRegistrationId: regId,
+          ownIdentitySerialized: own.serialized,
+          ownRegistrationId: ownRegistrationId,
+          sessionSerialized:
+              sessionKey != null && _bytesEqual(sessionKey, checked.identity)
+                  ? session
+                  : null,
+          trustedIdentity: checked.identity,
           signedPrekeyRecordsSerialized: [spk.serialized],
-          oneTimePrekeyRecordsSerialized: otpkRecords,
-          kyberPrekeyRecordsSerialized: kpkRecords,
+          oneTimePrekeyRecordsSerialized: [
+            if (oneTime != null) oneTime.serialized
+          ],
+          kyberPrekeyRecordsSerialized: [if (kyber != null) kyber.serialized],
           ciphertext: ciphertext,
         );
-        await _storage.saveSession(peerUserId, result.updatedSessionSerialized);
-        final consumedOtpk = result.consumedOneTimePrekeyId;
-        if (consumedOtpk != null) {
-          await _storage.deleteOneTimePreKey(consumedOtpk);
-        }
-        final consumedKpk = result.consumedKyberPrekeyId;
-        if (consumedKpk != null) {
-          await _storage.deleteKyberPreKey(consumedKpk);
-        }
-        return result.plaintext;
       } else {
-        // Whisper / SignalMessage path — session must already exist.
-        final session = await _storage.loadSession(peerUserId);
-        if (session == null) {
+        if (session == null || sessionKey == null) {
           throw StateError(
             'no session with $peerUserId for SignalMessage decrypt',
           );
         }
-        final result = decryptSignal1To1(
+        checked = await _checkIdentity(peerUserId, sessionKey, fetchIdentity);
+        result = decryptSignal1To1(
           ownUserId: ownUserId,
           remoteUserId: peerUserId,
-          ownIdentitySerialized: identity.serialized,
-          ownRegistrationId: regId,
+          ownIdentitySerialized: own.serialized,
+          ownRegistrationId: ownRegistrationId,
           sessionSerialized: session,
+          trustedIdentity: checked.identity,
           ciphertext: ciphertext,
         );
-        await _storage.saveSession(peerUserId, result.updatedSessionSerialized);
-        return result.plaintext;
       }
+      await _storage.apply(CryptoUpdate(
+        peerUserId: peerUserId,
+        session: result.updatedSessionSerialized,
+        identity: checked.isNew
+            ? PeerIdentityInfo(identityPublic: checked.identity)
+            : null,
+        usedOneTimePreKey: result.consumedOneTimePrekeyId,
+        usedKyberPreKey: result.consumedKyberPrekeyId,
+        plaintext: messageId == null
+            ? null
+            : (id: messageId, text: utf8.decode(result.plaintext)),
+      ));
+      return result.plaintext;
     });
   }
 
@@ -868,175 +953,176 @@ class SignalClient {
   // envelopes through the existing [encryptMessageFor] +
   // [decryptMessageFrom] 1:1 path.
 
-  /// Ensures we have a sender-key chain for this group at the given
-  /// conversation epoch. Three outcomes:
-  ///   - We have a record AND its epoch matches [currentEpoch] →
-  ///     returns null (no SKDM needed, just send).
-  ///   - We have a record but it was generated under an older epoch
-  ///     (membership changed server-side) → rotate: drop old record,
-  ///     generate fresh chain, record new epoch, return new SKDM.
-  ///   - We have no record → first send: generate, record epoch,
-  ///     return SKDM.
+  /// Our group key for [currentEpoch], and who has been sent it. Creates a
+  /// new one on the first send and whenever membership changed, so a removed
+  /// member's copy stops working.
   ///
-  /// When non-null, the caller MUST 1:1-deliver the returned SKDM to
-  /// every OTHER current member BEFORE sending any ciphertext
-  /// encrypted from the new chain, or recipients will receive a
-  /// group message they cannot decrypt.
+  /// Send [GroupKeyDelivery.distribution] 1:1 to each member not in
+  /// `delivered` before the group message, and record each one with
+  /// [markGroupKeyDelivered]. Anyone missed gets the same key next time.
   ///
-  /// [currentEpoch] should come from the caller's freshly-fetched
-  /// Conversation — using a stale cached value would let us send
-  /// without rotating, and a removed member who retained a
-  /// sender-key record would still be able to decrypt.
-  Future<Uint8List?> ensureOwnGroupSenderKey({
+  /// [currentEpoch] should come from a freshly fetched Conversation.
+  Future<GroupKeyDelivery> prepareGroupKey({
     required String ownUserId,
     required String conversationId,
     required int currentEpoch,
   }) async {
     await initialize();
-    final existing = await _storage.loadSenderKey(conversationId, ownUserId);
-    final storedEpoch = await _storage.loadOwnSenderKeyEpoch(
-      conversationId,
-      ownUserId,
-    );
-
-    // Fast path — we're already in sync with this epoch, nothing to
-    // distribute.
-    if (existing != null &&
-        storedEpoch != null &&
-        storedEpoch >= currentEpoch) {
-      return null;
-    }
-
-    // Rotation or first-send. Drop any prior record so libsignal
-    // generates a fresh chain key rather than forking the existing
-    // one — forward-secrecy matters here, a removed member who held
-    // the old chain shouldn't be able to derive the new one.
-    if (existing != null) {
-      await _storage.deleteSenderKey(conversationId, ownUserId);
-    }
-    final out = createGroupSenderKey(
-      ownUserId: ownUserId,
-      conversationId: conversationId,
-      existingOwnRecord: null,
-    );
-    await _storage.saveSenderKey(
-      conversationId,
-      ownUserId,
-      out.updatedRecord,
-    );
-    await _storage.saveOwnSenderKeyEpoch(
-      conversationId,
-      ownUserId,
-      currentEpoch,
-    );
-    return out.skdm;
+    return _locked(_groupLock(conversationId, ownUserId), () async {
+      final record = await _storage.loadSenderKey(conversationId, ownUserId);
+      final delivery =
+          await _storage.loadGroupKeyDelivery(conversationId, ownUserId);
+      if (record != null &&
+          delivery != null &&
+          delivery.epoch >= currentEpoch) {
+        return delivery;
+      }
+      final created = createGroupSenderKey(
+        ownUserId: ownUserId,
+        conversationId: conversationId,
+        existingOwnRecord: null,
+      );
+      final fresh =
+          GroupKeyDelivery(epoch: currentEpoch, distribution: created.skdm);
+      await _storage.apply(CryptoUpdate(
+        senderKey: (
+          conversationId: conversationId,
+          senderUserId: ownUserId,
+          record: created.updatedRecord
+        ),
+        delivery: (
+          conversationId: conversationId,
+          ownUserId: ownUserId,
+          value: fresh
+        ),
+      ));
+      return fresh;
+    });
   }
 
-  /// Forcibly regenerates our sender-key chain. Call on membership
-  /// change — the new SKDM must be redistributed to the CURRENT
-  /// member set, so previously-trusted devices that have left can't
-  /// decrypt anything new. Returns the fresh SKDM bytes.
-  Future<Uint8List> rotateOwnGroupSenderKey({
+  Future<void> markGroupKeyDelivered({
     required String ownUserId,
     required String conversationId,
-  }) async {
-    await initialize();
-    // Drop our prior record before creating — passing
-    // `existing_own_record: None` to the Rust side generates an
-    // entirely new chain key.
-    await _storage.deleteSenderKey(conversationId, ownUserId);
-    final out = createGroupSenderKey(
-      ownUserId: ownUserId,
-      conversationId: conversationId,
-      existingOwnRecord: null,
-    );
-    await _storage.saveSenderKey(
-      conversationId,
-      ownUserId,
-      out.updatedRecord,
-    );
-    return out.skdm;
-  }
+    required int epoch,
+    required String memberId,
+  }) =>
+      _locked(_groupLock(conversationId, ownUserId), () async {
+        final delivery =
+            await _storage.loadGroupKeyDelivery(conversationId, ownUserId);
+        if (delivery == null || delivery.epoch != epoch) return;
+        await _storage.apply(CryptoUpdate(delivery: (
+          conversationId: conversationId,
+          ownUserId: ownUserId,
+          value: delivery.withDelivered(memberId)
+        )));
+      });
 
   /// Processes a peer's SKDM after the caller has 1:1-decrypted it
   /// via [decryptMessageFrom]. Merges into our sender-key store so
-  /// subsequent group messages from that sender decrypt cleanly.
+  /// subsequent group messages from that sender decrypt cleanly. With a
+  /// [messageId], the saved copy of the key is replaced by [handledText] in
+  /// the same step, so it's never applied twice or left lying around.
   Future<void> processGroupSenderKeyFrom({
     required String senderUserId,
     required String conversationId,
     required Uint8List skdmBytes,
+    String? messageId,
   }) async {
     await initialize();
-    final existing = await _storage.loadSenderKey(conversationId, senderUserId);
-    final updated = processGroupSenderKey(
-      senderUserId: senderUserId,
-      conversationId: conversationId,
-      skdmBytes: skdmBytes,
-      existingSenderRecord: existing,
-    );
-    await _storage.saveSenderKey(conversationId, senderUserId, updated);
+    return _locked(_groupLock(conversationId, senderUserId), () async {
+      final existing =
+          await _storage.loadSenderKey(conversationId, senderUserId);
+      final updated = processGroupSenderKey(
+        senderUserId: senderUserId,
+        conversationId: conversationId,
+        skdmBytes: skdmBytes,
+        existingSenderRecord: existing,
+      );
+      await _storage.apply(CryptoUpdate(
+        senderKey: (
+          conversationId: conversationId,
+          senderUserId: senderUserId,
+          record: updated
+        ),
+        plaintext:
+            messageId == null ? null : (id: messageId, text: handledText),
+      ));
+    });
   }
 
+  static const handledText = '{"v":1,"t":"handled"}';
+
   /// Encrypts `plaintext` for the group using our sender-key chain.
-  /// Caller must have previously [ensureOwnGroupSenderKey]-ed or
-  /// [rotateOwnGroupSenderKey]-ed; throws [StateError] otherwise.
+  /// Throws [StateError] unless [prepareGroupKey] was called first.
   Future<Uint8List> encryptGroupMessage({
     required String ownUserId,
     required String conversationId,
     required Uint8List plaintext,
   }) async {
     await initialize();
-    final ownRecord = await _storage.loadSenderKey(conversationId, ownUserId);
-    if (ownRecord == null) {
-      throw StateError(
-        'no sender-key chain for conv=$conversationId; '
-        'call ensureOwnGroupSenderKey() first',
+    return _locked(_groupLock(conversationId, ownUserId), () async {
+      final ownRecord = await _storage.loadSenderKey(conversationId, ownUserId);
+      if (ownRecord == null) {
+        throw StateError(
+          'no sender-key chain for conv=$conversationId; '
+          'call prepareGroupKey() first',
+        );
+      }
+      final result = encryptGroup(
+        ownUserId: ownUserId,
+        conversationId: conversationId,
+        ownRecord: ownRecord,
+        plaintext: plaintext,
       );
-    }
-    final result = encryptGroup(
-      ownUserId: ownUserId,
-      conversationId: conversationId,
-      ownRecord: ownRecord,
-      plaintext: plaintext,
-    );
-    await _storage.saveSenderKey(
-      conversationId,
-      ownUserId,
-      result.updatedRecord,
-    );
-    return result.ciphertext;
+      await _storage.saveSenderKey(
+        conversationId,
+        ownUserId,
+        result.updatedRecord,
+      );
+      return result.ciphertext;
+    });
   }
 
   /// Decrypts a group message from `senderUserId`. Throws
-  /// [StateError] if we haven't yet processed their SKDM — the
-  /// caller should buffer the ciphertext and retry when the SKDM
-  /// arrives (it may be out-of-order relative to the group message).
+  /// [StateError] if we haven't yet processed their SKDM. The text is saved
+  /// under [messageId] together with the advanced key.
   Future<Uint8List> decryptGroupMessage({
     required String senderUserId,
     required String conversationId,
     required Uint8List ciphertext,
+    String? messageId,
   }) async {
     await initialize();
-    final senderRecord =
-        await _storage.loadSenderKey(conversationId, senderUserId);
-    if (senderRecord == null) {
-      throw StateError(
-        'no sender-key record for sender=$senderUserId in '
-        'conv=$conversationId (did their SKDM arrive?)',
+    return _locked(_groupLock(conversationId, senderUserId), () async {
+      final saved =
+          messageId == null ? null : await _storage.loadPlaintext(messageId);
+      if (saved != null) return Uint8List.fromList(utf8.encode(saved));
+      final senderRecord =
+          await _storage.loadSenderKey(conversationId, senderUserId);
+      if (senderRecord == null) {
+        throw StateError(
+          'no sender-key record for sender=$senderUserId in '
+          'conv=$conversationId (did their SKDM arrive?)',
+        );
+      }
+      final result = decryptGroup(
+        senderUserId: senderUserId,
+        conversationId: conversationId,
+        senderRecord: senderRecord,
+        ciphertext: ciphertext,
       );
-    }
-    final result = decryptGroup(
-      senderUserId: senderUserId,
-      conversationId: conversationId,
-      senderRecord: senderRecord,
-      ciphertext: ciphertext,
-    );
-    await _storage.saveSenderKey(
-      conversationId,
-      senderUserId,
-      result.updatedRecord,
-    );
-    return result.plaintext;
+      await _storage.apply(CryptoUpdate(
+        senderKey: (
+          conversationId: conversationId,
+          senderUserId: senderUserId,
+          record: result.updatedRecord
+        ),
+        plaintext: messageId == null
+            ? null
+            : (id: messageId, text: utf8.decode(result.plaintext)),
+      ));
+      return result.plaintext;
+    });
   }
 
   // ---- internals ----

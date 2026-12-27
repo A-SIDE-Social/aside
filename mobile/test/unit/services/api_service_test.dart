@@ -373,30 +373,6 @@ void main() {
       expect(captured['user_id'], 'u2');
     });
 
-    test('sendMessage sends body and mediaUrl', () async {
-      when(() => mockDio.post(
-            ApiEndpoints.messages('c1'),
-            data: any(named: 'data'),
-          )).thenAnswer((_) async => Response(
-            requestOptions: RequestOptions(path: ''),
-            data: {
-              'message': {'id': 'm1'}
-            },
-            statusCode: 201,
-          ));
-
-      await apiService.sendMessage('c1',
-          body: 'Hi', mediaUrl: 'https://example.com/img.jpg');
-
-      final captured = verify(() => mockDio.post(
-            ApiEndpoints.messages('c1'),
-            data: captureAny(named: 'data'),
-          )).captured.single as Map<String, dynamic>;
-
-      expect(captured['body'], 'Hi');
-      expect(captured['media_url'], 'https://example.com/img.jpg');
-    });
-
     test('sendMessage can send E2EE epoch metadata', () async {
       when(() => mockDio.post(
             ApiEndpoints.messages('c1'),

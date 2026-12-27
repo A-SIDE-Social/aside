@@ -180,9 +180,12 @@ class ApiService {
     return response.data['users'] ?? response.data;
   }
 
-  Future<dynamic> deleteMe() async {
-    final response = await _dio.delete(ApiEndpoints.me);
-    return response.data;
+  Future<void> requestAccountDeletion() async {
+    await _client.postForKeySession(ApiEndpoints.accountDeletionCode, {});
+  }
+
+  Future<void> deleteMe(String code) async {
+    await _client.sendForKeySession('DELETE', ApiEndpoints.me, {'code': code});
   }
 
   // ---------------------------------------------------------------------------
@@ -729,26 +732,13 @@ class ApiService {
     return response.data;
   }
 
-  /// Sends a message. Two modes:
-  ///
-  /// - Legacy plaintext: pass [body] and/or [mediaUrl]. Works on
-  ///   conversations where `is_e2ee = false`. Server rejects this
-  ///   path on E2EE conversations.
-  ///
-  /// - E2EE envelope: pass [ciphertextBase64] + [envelopeType] +
-  ///   [protocolVersion]. The ciphertext is libsignal's serialized
-  ///   CiphertextMessage (PKM or SignalMessage, distinguished by
-  ///   `protocol_version` — 2 = PreKey, 3 = Signal). Server rejects
-  ///   this path on legacy conversations.
-  ///
-  /// Callers shouldn't pass both sets — the server will reject that.
+  /// Sends an encrypted envelope. [protocolVersion] is libsignal's message
+  /// type for 1:1 envelopes: 2 opens a session, 3 continues one.
   Future<dynamic> sendMessage(
     String conversationId, {
-    String? body,
-    String? mediaUrl,
-    String? ciphertextBase64,
-    String? envelopeType,
-    int? protocolVersion,
+    required String ciphertextBase64,
+    required String envelopeType,
+    required int protocolVersion,
     int? conversationEpoch,
     // Phase 1f: for `envelope_type == 'signal_skdm'` control rows,
     // targets a single member of the group so only that user
@@ -759,11 +749,9 @@ class ApiService {
     final response = await _dio.post(
       ApiEndpoints.messages(conversationId),
       data: {
-        if (body != null) 'body': body,
-        if (mediaUrl != null) 'media_url': mediaUrl,
-        if (ciphertextBase64 != null) 'ciphertext': ciphertextBase64,
-        if (envelopeType != null) 'envelope_type': envelopeType,
-        if (protocolVersion != null) 'protocol_version': protocolVersion,
+        'ciphertext': ciphertextBase64,
+        'envelope_type': envelopeType,
+        'protocol_version': protocolVersion,
         if (conversationEpoch != null) 'conversation_epoch': conversationEpoch,
         if (recipientId != null) 'recipient_id': recipientId,
       },
@@ -892,8 +880,75 @@ class ApiService {
 
   /// Upload or reconcile saved public keys. A different active identity remains
   /// a conflict; never automatically revoke it to make an upload succeed.
-  Future<void> uploadDeviceKeys(Map<String, dynamic> bundleJson) async {
-    await _client.postForKeySession(ApiEndpoints.deviceKeysUpload, bundleJson);
+  Future<Map<String, dynamic>> uploadDeviceKeys(
+      Map<String, dynamic> bundleJson) async {
+    final response = await _client.postForKeySession(
+        ApiEndpoints.deviceKeysUpload, bundleJson);
+    final data = response.data;
+    return data is Map ? Map<String, dynamic>.from(data) : const {};
+  }
+
+  /// How many of this account's prekeys the server can still hand out.
+  Future<Map<String, dynamic>> deviceKeyStatus() async {
+    final response = await _dio.get(ApiEndpoints.deviceKeysStatus,
+        options: Options(extra: {'sensitiveMedia': true}));
+    return Map<String, dynamic>.from(response.data as Map);
+  }
+
+  /// Starts proving that this device holds the registered identity key.
+  Future<({String challenge, String registrationId})> requestDeviceClaim(
+      {required String ownerUserId, required String identityKey}) async {
+    final response =
+        await _client.postForKeySession(ApiEndpoints.deviceKeysChallenge, {
+      'owner_user_id': ownerUserId,
+      'identity_key_pub': identityKey,
+    });
+    final data = response.data as Map;
+    return (
+      challenge: data['challenge'] as String,
+      registrationId: data['registration_id'] as String
+    );
+  }
+
+  Future<void> confirmDeviceClaim(
+      {required String ownerUserId,
+      required String challenge,
+      required String signature}) async {
+    await _client.postForKeySession(ApiEndpoints.deviceKeysClaim, {
+      'owner_user_id': ownerUserId,
+      'challenge': challenge,
+      'signature': signature,
+    });
+  }
+
+  // ── Changing the sign-in email ──────────────────────────────
+
+  Future<void> startEmailChange() async {
+    await _client.postForKeySession(ApiEndpoints.emailChangeStart, {});
+  }
+
+  /// Returns the ticket the remaining steps need.
+  Future<String> verifyEmailChange(String code) async {
+    final response = await _client
+        .postForKeySession(ApiEndpoints.emailChangeVerify, {'code': code});
+    return (response.data as Map)['ticket'] as String;
+  }
+
+  Future<void> sendNewEmailCode(
+      {required String ticket, required String email}) async {
+    await _client.postForKeySession(
+        ApiEndpoints.emailChangeNew, {'ticket': ticket, 'email': email});
+  }
+
+  /// Returns the address the account now uses.
+  Future<String> confirmEmailChange(
+      {required String ticket,
+      required String email,
+      required String code}) async {
+    final response = await _client.postForKeySession(
+        ApiEndpoints.emailChangeConfirm,
+        {'ticket': ticket, 'email': email, 'code': code});
+    return (response.data as Map)['email'] as String;
   }
 
   Future<String> requestMessagingRecovery(Map<String, dynamic> bundle) async {

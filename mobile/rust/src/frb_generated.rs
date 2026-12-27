@@ -38,7 +38,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.12.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -141737482;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -941617901;
 
 // Section: executor
 
@@ -214,6 +214,8 @@ fn wire__crate__api__session_1to1__decrypt_prekey_1to1_impl(
             let api_remote_user_id = <String>::sse_decode(&mut deserializer);
             let api_own_identity_serialized = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_own_registration_id = <u32>::sse_decode(&mut deserializer);
+            let api_session_serialized = <Option<Vec<u8>>>::sse_decode(&mut deserializer);
+            let api_trusted_identity = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_signed_prekey_records_serialized =
                 <Vec<Vec<u8>>>::sse_decode(&mut deserializer);
             let api_one_time_prekey_records_serialized =
@@ -228,6 +230,8 @@ fn wire__crate__api__session_1to1__decrypt_prekey_1to1_impl(
                         api_remote_user_id,
                         api_own_identity_serialized,
                         api_own_registration_id,
+                        api_session_serialized,
+                        api_trusted_identity,
                         api_signed_prekey_records_serialized,
                         api_one_time_prekey_records_serialized,
                         api_kyber_prekey_records_serialized,
@@ -265,6 +269,7 @@ fn wire__crate__api__session_1to1__decrypt_signal_1to1_impl(
             let api_own_identity_serialized = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_own_registration_id = <u32>::sse_decode(&mut deserializer);
             let api_session_serialized = <Vec<u8>>::sse_decode(&mut deserializer);
+            let api_trusted_identity = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_ciphertext = <Vec<u8>>::sse_decode(&mut deserializer);
             deserializer.end();
             transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
@@ -275,6 +280,7 @@ fn wire__crate__api__session_1to1__decrypt_signal_1to1_impl(
                         api_own_identity_serialized,
                         api_own_registration_id,
                         api_session_serialized,
+                        api_trusted_identity,
                         api_ciphertext,
                     )?;
                     Ok(output_ok)
@@ -341,6 +347,7 @@ fn wire__crate__api__session_1to1__encrypt_1to1_impl(
             let api_own_identity_serialized = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_own_registration_id = <u32>::sse_decode(&mut deserializer);
             let api_session_serialized = <Vec<u8>>::sse_decode(&mut deserializer);
+            let api_trusted_identity = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_plaintext = <Vec<u8>>::sse_decode(&mut deserializer);
             deserializer.end();
             transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
@@ -351,6 +358,7 @@ fn wire__crate__api__session_1to1__encrypt_1to1_impl(
                         api_own_identity_serialized,
                         api_own_registration_id,
                         api_session_serialized,
+                        api_trusted_identity,
                         api_plaintext,
                     )?;
                     Ok(output_ok)
@@ -726,6 +734,38 @@ fn wire__crate__api__session_1to1__initiate_1to1_session_impl(
         },
     )
 }
+fn wire__crate__api__session_1to1__prekey_message_info_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "prekey_message_info",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_ciphertext = <Vec<u8>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                (move || {
+                    let output_ok = crate::api::session_1to1::prekey_message_info(api_ciphertext)?;
+                    Ok(output_ok)
+                })(),
+            )
+        },
+    )
+}
 fn wire__crate__api__session_group__process_group_sender_key_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -759,6 +799,79 @@ fn wire__crate__api__session_group__process_group_sender_key_impl(
                         api_conversation_id,
                         api_skdm_bytes,
                         api_existing_sender_record,
+                    )?;
+                    Ok(output_ok)
+                })(),
+            )
+        },
+    )
+}
+fn wire__crate__api__session_1to1__session_remote_identity_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "session_remote_identity",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session_serialized = <Vec<u8>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                (move || {
+                    let output_ok =
+                        crate::api::session_1to1::session_remote_identity(api_session_serialized)?;
+                    Ok(output_ok)
+                })(),
+            )
+        },
+    )
+}
+fn wire__crate__api__identity__sign_device_claim_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sign_device_claim",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_identity_serialized = <Vec<u8>>::sse_decode(&mut deserializer);
+            let api_user_id = <String>::sse_decode(&mut deserializer);
+            let api_registration_id = <String>::sse_decode(&mut deserializer);
+            let api_challenge = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                (move || {
+                    let output_ok = crate::api::identity::sign_device_claim(
+                        api_identity_serialized,
+                        api_user_id,
+                        api_registration_id,
+                        api_challenge,
                     )?;
                     Ok(output_ok)
                 })(),
@@ -1017,6 +1130,22 @@ impl SseDecode for Option<Vec<u8>> {
     }
 }
 
+impl SseDecode for crate::api::session_1to1::PrekeyMessageInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_identityKey = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_signedPrekeyId = <u32>::sse_decode(deserializer);
+        let mut var_oneTimePrekeyId = <Option<u32>>::sse_decode(deserializer);
+        let mut var_kyberPrekeyId = <Option<u32>>::sse_decode(deserializer);
+        return crate::api::session_1to1::PrekeyMessageInfo {
+            identity_key: var_identityKey,
+            signed_prekey_id: var_signedPrekeyId,
+            one_time_prekey_id: var_oneTimePrekeyId,
+            kyber_prekey_id: var_kyberPrekeyId,
+        };
+    }
+}
+
 impl SseDecode for crate::api::prekeys::SignedPreKey {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1105,12 +1234,19 @@ fn pde_ffi_dispatcher_sync_impl(
         18 => {
             wire__crate__api__session_1to1__initiate_1to1_session_impl(ptr, rust_vec_len, data_len)
         }
-        19 => wire__crate__api__session_group__process_group_sender_key_impl(
+        19 => wire__crate__api__session_1to1__prekey_message_info_impl(ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__session_group__process_group_sender_key_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        20 => wire__crate__api__prekeys__verify_signed_prekey_impl(ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__session_1to1__session_remote_identity_impl(
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        22 => wire__crate__api__identity__sign_device_claim_impl(ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__prekeys__verify_signed_prekey_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1294,6 +1430,29 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::prekeys::OneTimePreKey>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::session_1to1::PrekeyMessageInfo {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.identity_key.into_into_dart().into_dart(),
+            self.signed_prekey_id.into_into_dart().into_dart(),
+            self.one_time_prekey_id.into_into_dart().into_dart(),
+            self.kyber_prekey_id.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::session_1to1::PrekeyMessageInfo
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::session_1to1::PrekeyMessageInfo>
+    for crate::api::session_1to1::PrekeyMessageInfo
+{
+    fn into_into_dart(self) -> crate::api::session_1to1::PrekeyMessageInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::prekeys::SignedPreKey {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -1472,6 +1631,16 @@ impl SseEncode for Option<Vec<u8>> {
         if let Some(value) = self {
             <Vec<u8>>::sse_encode(value, serializer);
         }
+    }
+}
+
+impl SseEncode for crate::api::session_1to1::PrekeyMessageInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <Vec<u8>>::sse_encode(self.identity_key, serializer);
+        <u32>::sse_encode(self.signed_prekey_id, serializer);
+        <Option<u32>>::sse_encode(self.one_time_prekey_id, serializer);
+        <Option<u32>>::sse_encode(self.kyber_prekey_id, serializer);
     }
 }
 

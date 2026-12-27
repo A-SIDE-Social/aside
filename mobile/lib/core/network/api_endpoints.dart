@@ -112,6 +112,14 @@ class ApiEndpoints {
   static const deviceKeysAllocation = '$base/devices/keys/prekey-allocation';
   static const deviceKeysReplenish = '$base/devices/keys/replenish';
   static const deviceKeysRotateSigned = '$base/devices/keys/rotate-signed';
+  static const deviceKeysStatus = '$base/devices/keys/status';
+  static const deviceKeysChallenge = '$base/devices/keys/challenge';
+  static const deviceKeysClaim = '$base/devices/keys/claim';
+  static const accountDeletionCode = '$base/users/me/deletion-code';
+  static const emailChangeStart = '$base/users/me/email/start';
+  static const emailChangeVerify = '$base/users/me/email/verify';
+  static const emailChangeNew = '$base/users/me/email/new';
+  static const emailChangeConfirm = '$base/users/me/email/confirm';
   static const deviceKeysRevoke = '$base/devices/revoke';
   static String userKeyBundle(String userId) => '$base/users/$userId/keybundle';
 

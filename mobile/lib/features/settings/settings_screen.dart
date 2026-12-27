@@ -66,6 +66,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
             ),
 
+          if (user != null) ...[
+            const SizedBox(height: 16),
+            AppCard(
+              padding: EdgeInsets.zero,
+              child: _SettingsRow(
+                title: 'Sign-in email',
+                trailing: Expanded(
+                  child: Text(
+                    '   ${user.email ?? ''}',
+                    maxLines: 1,
+                    textAlign: TextAlign.end,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium
+                        ?.copyWith(color: colors.textTertiary),
+                  ),
+                ),
+                onTap: () => context.push('/settings/email'),
+              ),
+            ),
+          ],
+
           const SizedBox(height: 16),
 
           // Friends — people-side of the social graph. "Friends" sits
@@ -379,13 +400,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   title: 'Deactivate Account',
                   titleColor: AppColors.error,
                   showDivider: true,
-                  onTap: () => _openAccountAction(context, 'deactivate', user),
+                  onTap: () => _openDeactivation(context, user),
                 ),
                 _SettingsRow(
                   title: 'Delete Account',
                   titleColor: AppColors.error,
                   showDivider: false,
-                  onTap: () => _openAccountAction(context, 'delete', user),
+                  onTap: () => context.push('/settings/delete-account'),
                 ),
               ],
             ),
@@ -440,16 +461,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
-  void _openAccountAction(BuildContext context, String action, User? user) {
+  void _openDeactivation(BuildContext context, User? user) {
     final colors = AppColors.of(context);
     final theme = Theme.of(context);
-    final isDeactivate = action == 'deactivate';
 
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => Scaffold(
           appBar: AppBar(
-            title: Text(isDeactivate ? 'Deactivate Account' : 'Delete Account'),
+            title: const Text('Deactivate Account'),
           ),
           body: Padding(
             padding: const EdgeInsets.all(24),
@@ -457,24 +477,18 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Icon(
-                  isDeactivate
-                      ? Icons.pause_circle_outline_rounded
-                      : Icons.warning_amber_rounded,
+                  Icons.pause_circle_outline_rounded,
                   size: 48,
-                  color: isDeactivate ? colors.textTertiary : AppColors.error,
+                  color: colors.textTertiary,
                 ),
                 const SizedBox(height: 24),
                 Text(
-                  isDeactivate
-                      ? 'Take a break'
-                      : 'Permanently delete your account',
+                  'Take a break',
                   style: theme.textTheme.headlineSmall,
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  isDeactivate
-                      ? 'Your account will be hidden and your content will no longer be visible to connections. You can reactivate at any time by signing back in.'
-                      : 'This will permanently delete your account, posts, messages, and all associated data. This action cannot be undone.',
+                  'Your account will be hidden and your content will no longer be visible to connections. You can reactivate at any time by signing back in.',
                   style: theme.textTheme.bodyMedium?.copyWith(
                     color: colors.textSecondary,
                   ),
@@ -485,10 +499,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   child: ElevatedButton(
                     onPressed: () {
                       final subject = Uri.encodeComponent(
-                        '${isDeactivate ? 'Deactivate' : 'Delete'} Account Request',
+                        'Deactivate Account Request',
                       );
                       final body = Uri.encodeComponent(
-                        'Please ${isDeactivate ? 'deactivate' : 'delete'} my account.\n\nUser ID: ${user?.id ?? 'unknown'}\nName: ${user?.displayName ?? 'unknown'}',
+                        'Please deactivate my account.\n\nUser ID: ${user?.id ?? 'unknown'}\nName: ${user?.displayName ?? 'unknown'}',
                       );
                       launchUrl(
                         Uri.parse(
@@ -496,14 +510,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         ),
                       );
                     },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: isDeactivate ? null : AppColors.error,
-                    ),
-                    child: Text(
-                      isDeactivate
-                          ? 'Request Deactivation'
-                          : 'Request Account Deletion',
-                    ),
+                    child: const Text('Request Deactivation'),
                   ),
                 ),
               ],

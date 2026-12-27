@@ -216,6 +216,7 @@ class AuthNotifier extends Notifier<AuthState> {
         state = state.copyWith(
             keyRegistrationStatus: KeyRegistrationStatus.ready,
             keyRegistrationIssue: KeyRegistrationIssue.none);
+        unawaited(refillPrekeys());
       }
     } catch (error) {
       if (!ref.mounted || state.user?.id != ownerUserId) return;
@@ -246,6 +247,49 @@ class AuthNotifier extends Notifier<AuthState> {
           ? 'Encryption key recovery is required'
           : 'Encryption key registration is temporarily unavailable');
     }
+  }
+
+  DateTime? _lastRefill;
+
+  /// Keeps enough prekeys on the server for new contacts to start a chat.
+  /// Called on every resume, so it only checks once an hour.
+  Future<void> refillPrekeys() async {
+    final sync = _keyRegistrySync;
+    final last = _lastRefill;
+    if (sync == null ||
+        state.keyRegistrationStatus != KeyRegistrationStatus.ready ||
+        (last != null &&
+            DateTime.now().difference(last) < const Duration(hours: 1))) {
+      return;
+    }
+    _lastRefill = DateTime.now();
+    try {
+      await sync.replenishIfNeeded();
+    } catch (_) {
+      _lastRefill = null;
+      debugPrint('Prekey refill will be retried');
+    }
+  }
+
+  Future<void> startEmailChange() => _apiService.startEmailChange();
+
+  Future<String> verifyEmailChange(String code) =>
+      _apiService.verifyEmailChange(code);
+
+  Future<void> sendNewEmailCode(
+          {required String ticket, required String email}) =>
+      _apiService.sendNewEmailCode(ticket: ticket, email: email);
+
+  Future<void> confirmEmailChange(
+      {required String ticket,
+      required String email,
+      required String code}) async {
+    final owner = state.user?.id;
+    final saved = await _apiService.confirmEmailChange(
+        ticket: ticket, email: email, code: code);
+    final user = state.user;
+    if (!ref.mounted || user == null || user.id != owner) return;
+    state = state.copyWith(user: user.copyWith(email: saved));
   }
 
   Future<void> requestMessagingRecovery() async {
@@ -472,6 +516,19 @@ class AuthNotifier extends Notifier<AuthState> {
 
   /// Deliberate user sign-out: best-effort server cleanup, then local cleanup.
   Future<void> signOut() => _beginSignOut(performServerCleanup: true);
+
+  Future<void> requestAccountDeletion() => _apiService.requestAccountDeletion();
+
+  /// Deletes the account, then clears everything it left on this device.
+  Future<void> deleteAccount(String code) async {
+    await _apiService.deleteMe(code);
+    try {
+      await _keyRegistrySync?.resetKeys(revoke: false);
+    } catch (_) {
+      debugPrint('Local encryption keys could not be cleared');
+    }
+    await _beginSignOut(performServerCleanup: false);
+  }
 
   Future<void> _beginSignOut({required bool performServerCleanup}) {
     final inFlight = _signOutInFlight;

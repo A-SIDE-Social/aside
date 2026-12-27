@@ -1,8 +1,9 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -14,170 +15,49 @@ import '../../core/cache/image_cache_manager.dart';
 import '../../core/config/app_colors.dart';
 import '../../core/config/constants.dart';
 import '../../core/crypto/key_storage.dart';
+import '../../core/crypto/message_decryptor.dart';
 import '../../core/crypto/message_envelope.dart';
-import '../../core/crypto/signal_client.dart';
+import '../../core/crypto/message_sender.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
 import '../../widgets/widgets.dart';
 import 'conversations_screen.dart' show conversationsProvider;
 
-/// Decrypts a list of messages in place.
-///
-///   - Legacy plaintext messages pass through untouched.
-///   - Own-sent E2EE messages re-hydrate body from the local
-///     plaintext cache (server stores ciphertext only; Double Ratchet
-///     is one-way so we can't decrypt our own outgoing envelopes).
-///   - Incoming E2EE messages get decrypted via SignalClient.
-///   - Any decrypt that throws leaves body null so the UI can render
-///     a "couldn't decrypt" placeholder rather than blocking the
-///     whole list on one bad envelope.
-Message _applyEnvelope(Message msg, String plaintextText) {
-  final env = decodeEnvelope(Uint8List.fromList(utf8.encode(plaintextText)));
-  return msg.copyWithEnvelope(body: env.body, attachment: env.attachment);
-}
+/// Reads and sends encrypted messages for the signed-in account.
+final messageDecryptorProvider = Provider.autoDispose<MessageDecryptor?>((ref) {
+  final ownId = ref.watch(authProvider.select((auth) => auth.user?.id));
+  if (ownId == null) return null;
+  return MessageDecryptor(
+      ref.watch(signalClientProvider),
+      ref.watch(keyStorageProvider),
+      ownId,
+      ref.watch(apiServiceProvider).getUserKeyIdentity);
+});
 
-Future<List<Message>> _decryptMessages(
-  List<Message> raw,
-  SignalClient signal,
-  KeyStorage storage,
-  String ownUserId,
-) async {
-  debugPrint('[e2ee] decrypt pass: ${raw.length} messages, ownId=$ownUserId');
-
-  // Pre-pass (Phase 1f): process any signal_skdm rows in this batch
-  // BEFORE we attempt to decrypt signal_group rows from the same
-  // senders. The server sorts messages newest-first, so in a batch
-  // the group message can precede its own SKDM (an SKDM + a first
-  // group message sent in quick succession end up at ~same created_
-  // at). Without this pre-pass we'd hit "no sender-key record" on
-  // the group message even though its SKDM is sitting three entries
-  // later in the same list.
-  //
-  // Own-sent SKDMs are skipped — we already have our own chain in
-  // storage from the send path, and the Double Ratchet is one-way
-  // so we can't decrypt our own outgoing envelope anyway.
-  for (final msg in raw) {
-    if (msg.envelopeType != 'signal_skdm') continue;
-    if (msg.senderId == ownUserId) continue;
-    final cipher64 = msg.ciphertextBase64;
-    if (cipher64 == null) continue;
-    try {
-      final cipher = base64.decode(cipher64);
-      final inner = await signal.decryptMessageFrom(
-        ownUserId,
-        msg.senderId,
-        msg.protocolVersion ?? 3,
-        cipher,
-      );
-      final env = decodeEnvelope(inner);
-      final groupConvId = env.groupSkdmConversationId;
-      final skdmBytes = env.groupSkdmBytes;
-      if (env.isGroupSkdm && groupConvId != null && skdmBytes != null) {
-        await signal.processGroupSenderKeyFrom(
-          senderUserId: msg.senderId,
-          conversationId: groupConvId,
-          skdmBytes: skdmBytes,
-        );
-        debugPrint(
-          '[e2ee] SKDM processed: from=${msg.senderId} conv=$groupConvId',
-        );
-      }
-    } catch (e) {
-      debugPrint('[e2ee] SKDM process failed msg=${msg.id}: $e');
-      // Swallow — a failed SKDM process just means future group
-      // messages from this sender will fail to decrypt. User sees
-      // "couldn't decrypt" placeholders, not a crash.
-    }
-  }
-
-  final out = <Message>[];
-  for (final msg in raw) {
-    // Phase 1f: SKDMs are invisible in the UI. Processed in the
-    // pre-pass above; here we just drop them from the output list
-    // so they never render as empty bubbles.
-    if (msg.envelopeType == 'signal_skdm') continue;
-
-    if (!msg.isEncryptedEnvelope) {
-      out.add(msg);
-      continue;
-    }
-    // Cache lookup first — applies to both own-sent (never decryptable
-    // by us again) AND incoming (we decrypted once on arrival and
-    // cached; re-decrypting would rewind the Double Ratchet to an
-    // earlier state and break future messages).
-    try {
-      final cached = await storage.loadPlaintext(msg.id);
-      if (cached != null) {
-        debugPrint('[e2ee] msg ${msg.id}: cache hit');
-        out.add(_applyEnvelope(msg, cached));
-        continue;
-      }
-    } catch (e) {
-      debugPrint('[e2ee] msg ${msg.id}: loadPlaintext threw: $e');
-      // Fall through — attempt decrypt if incoming, or leave empty if own.
-    }
-
-    if (msg.senderId == ownUserId) {
-      // Own outgoing, no cache. Can't recover — ratchet is one-way.
-      debugPrint('[e2ee] own msg ${msg.id}: cache miss, body empty');
-      out.add(msg);
-      continue;
-    }
-
-    // Incoming, no cache — first time we see it. Decrypt + cache.
-    try {
-      final ciphertextBytes = base64.decode(msg.ciphertextBase64!);
-      Uint8List plaintext;
-      if (msg.envelopeType == 'signal_group') {
-        // Phase 1f: group Sender Keys. Requires the sender's record
-        // to have been populated by a prior SKDM — handled by the
-        // pre-pass above or by an earlier socket event.
-        plaintext = await signal.decryptGroupMessage(
-          senderUserId: msg.senderId,
-          conversationId: msg.conversationId,
-          ciphertext: ciphertextBytes,
-        );
-      } else {
-        // signal_1to1 — pairwise Double Ratchet.
-        plaintext = await signal.decryptMessageFrom(
-          ownUserId,
-          msg.senderId,
-          msg.protocolVersion ?? 3,
-          ciphertextBytes,
-        );
-      }
-      final text = utf8.decode(plaintext);
-      debugPrint(
-        '[e2ee] msg ${msg.id}: decrypted ${plaintext.length} bytes '
-        '(type=${msg.envelopeType})',
-      );
-      // Persist so re-fetches serve from cache (critical — re-running
-      // the ratchet on an already-processed message breaks state).
-      try {
-        await storage.savePlaintext(msg.id, text);
-      } catch (e) {
-        debugPrint('[e2ee] msg ${msg.id}: savePlaintext threw: $e');
-      }
-      out.add(_applyEnvelope(msg, text));
-    } catch (e) {
-      debugPrint(
-        '[e2ee] msg ${msg.id}: decrypt failed (type=${msg.envelopeType}): $e',
-      );
-      out.add(msg);
-    }
-  }
-  debugPrint('[e2ee] decrypt pass done: ${out.length} messages returned');
-  return out;
-}
+final messageSenderProvider = Provider.autoDispose<MessageSender?>((ref) {
+  final ownId = ref.watch(authProvider.select((auth) => auth.user?.id));
+  if (ownId == null) return null;
+  return MessageSender(ref.watch(signalClientProvider),
+      ref.watch(apiServiceProvider), ref.watch(keyStorageProvider), ownId);
+});
 
 /// Result of loading messages, including paywall gate info.
 class MessagesResult {
   final List<Message> messages;
   final bool hasOlderMessages;
+  final Set<String> changedSenders;
+
+  /// Where the next page starts. Pages can include hidden group key rows, so
+  /// this can't be worked out from [messages].
+  final DateTime? oldestLoaded;
+  final bool hasMore;
 
   const MessagesResult({
     required this.messages,
     this.hasOlderMessages = false,
+    this.changedSenders = const {},
+    this.oldestLoaded,
+    this.hasMore = false,
   });
 }
 
@@ -190,21 +70,12 @@ final messagesProvider = FutureProvider.autoDispose
   final raw =
       list.map((e) => Message.fromJson(e as Map<String, dynamic>)).toList();
 
-  // Decrypt any envelopes in place before the UI touches them.
-  // If no one's authenticated yet we just pass through — callers
-  // shouldn't see E2EE messages in that state anyway.
-  final ownId = ref.watch(authProvider).user?.id;
-  final messages = ownId == null
-      ? raw
-      : await _decryptMessages(
-          raw,
-          ref.read(signalClientProvider),
-          ref.read(keyStorageProvider),
-          ownId,
-        );
-
+  final decrypted = await ref.watch(messageDecryptorProvider)?.decrypt(raw);
   return MessagesResult(
-    messages: messages,
+    messages: decrypted?.messages ?? raw,
+    changedSenders: decrypted?.changedSenders ?? const {},
+    oldestLoaded: raw.lastOrNull?.createdAt,
+    hasMore: raw.length >= 20,
     hasOlderMessages: data['has_older_messages'] as bool? ?? false,
   );
 });
@@ -282,6 +153,9 @@ class _ConversationDetailScreenState
   Future<void> _socketHandlerChain = Future<void>.value();
   PeerIdentityInfo? _peerIdentity;
 
+  /// People whose new messages wait until their new setup is accepted.
+  final Set<String> _changedPeople = {};
+
   @override
   void initState() {
     super.initState();
@@ -342,12 +216,114 @@ class _ConversationDetailScreenState
     final convId = _convId;
     if (convId == null) return;
     final conv = await ref.read(conversationProvider(convId).future);
-    if (!conv.isE2ee || conv.isGroup || conv.otherUserId == null) return;
-    final info = await ref
-        .read(signalClientProvider)
-        .peerIdentityInfo(conv.otherUserId!);
+    final peerId = conv.otherUserId;
+    if (conv.isGroup || peerId == null) return;
+    final info = await ref.read(signalClientProvider).peerIdentityInfo(peerId);
     if (!mounted) return;
-    setState(() => _peerIdentity = info);
+    setState(() {
+      _peerIdentity = info;
+      if (info?.needsConfirmation ?? false) _changedPeople.add(peerId);
+    });
+  }
+
+  String _namesOf(Iterable<String> userIds) {
+    final conv = ref.read(conversationProvider(_convId!)).value;
+    final names = [
+      for (final id in userIds)
+        if (conv?.otherUserId == id)
+          conv?.otherDisplayName ?? 'Someone'
+        else
+          [
+                for (final member in conv?.members ?? const <User>[])
+                  if (member.id == id) member.displayName
+              ].firstOrNull ??
+              'Someone'
+    ];
+    if (names.length < 2) return names.firstOrNull ?? 'Someone';
+    return '${names.take(names.length - 1).join(', ')} and ${names.last}';
+  }
+
+  /// Asks before trusting a new key. True once it's accepted.
+  Future<bool> _confirmChanged(Set<String> userIds) async {
+    final sender = ref.read(messageSenderProvider);
+    if (sender == null || userIds.isEmpty) return false;
+    final names = _namesOf(userIds);
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Messaging was set up again'),
+        content: Text(
+            '$names set up messaging again, usually because of a new phone or '
+            'a reinstall. If that seems unexpected, check with them another '
+            'way first.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Not now')),
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Continue')),
+        ],
+      ),
+    );
+    if (accepted != true || !mounted) return false;
+    try {
+      await sender.accept(userIds);
+    } catch (_) {
+      _showNotice('Couldn’t update messaging just now. Try again shortly.');
+      return false;
+    }
+    if (!mounted) return false;
+    setState(() => _changedPeople.removeAll(userIds));
+    ref.invalidate(messagesProvider(_convId!));
+    await _refreshPeerIdentityBanner();
+    return true;
+  }
+
+  void _showNotice(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(text), duration: const Duration(seconds: 6)));
+  }
+
+  /// Sends, asking first if anyone's messaging setup changed. Null if the
+  /// person chose not to continue.
+  Future<Message?> _send(Conversation conv, Uint8List envelope) async {
+    final sender = ref.read(messageSenderProvider);
+    if (sender == null) throw StateError('Sign in to continue');
+    SentMessage sent;
+    try {
+      sent = await sender.send(conv, envelope);
+    } on RecipientsChanged catch (change) {
+      if (!mounted || !await _confirmChanged({...change.userIds})) return null;
+      sent = await sender.send(conv, envelope);
+    }
+    if (sent.notReady.isNotEmpty) {
+      _showNotice('${_namesOf(sent.notReady)} can’t read this yet. They need '
+          'to open A/SIDE and finish setting up messaging.');
+    }
+    return sent.message;
+  }
+
+  String _sendError(Object error) {
+    if (error is RecipientsNotReady) {
+      final wait = error.retryAfter;
+      if (wait == null) {
+        return 'This can’t be sent yet. They need to open A/SIDE and finish '
+            'setting up messaging.';
+      }
+      final hours = (wait.inMinutes / 60).ceil();
+      final time = hours > 1
+          ? 'in about $hours hours'
+          : wait.inMinutes >= 60
+              ? 'in about an hour'
+              : 'in ${math.max(1, wait.inMinutes)} min';
+      return 'Secure setup was tried too often. Try again $time.';
+    }
+    if (error is DioException && error.response == null) {
+      return 'No connection. Your message wasn’t sent.';
+    }
+    return 'Couldn’t send that. Please try again.';
   }
 
   Future<void> _dismissIdentityChange() async {
@@ -375,15 +351,35 @@ class _ConversationDetailScreenState
     // plaintext body, and decrypting an own-E2EE envelope won't work.
     if (raw.senderId == ownId) return;
 
-    final decryptedList = await _decryptMessages(
-      [raw],
-      ref.read(signalClientProvider),
-      ref.read(keyStorageProvider),
-      ownId,
-    );
-    if (!mounted || decryptedList.isEmpty) return;
+    final result = await ref.read(messageDecryptorProvider)?.decrypt([raw]);
+    if (!mounted || result == null) return;
     setState(() {
-      _messages.insert(0, decryptedList.first);
+      _changedPeople.addAll(result.changedSenders);
+      if (result.messages.isNotEmpty) {
+        _messages.insert(0, result.messages.first);
+      }
+    });
+    if (result.gotGroupKey) await _retryUnreadable();
+  }
+
+  /// A group key can arrive after the messages it unlocks.
+  Future<void> _retryUnreadable() async {
+    final unreadable = [
+      for (final message in _messages)
+        if (message.isEncryptedEnvelope &&
+            message.body == null &&
+            message.attachment == null)
+          message
+    ];
+    if (unreadable.isEmpty) return;
+    final result =
+        await ref.read(messageDecryptorProvider)?.decrypt(unreadable);
+    if (!mounted || result == null) return;
+    final updated = {for (final m in result.messages) m.id: m};
+    setState(() {
+      for (var i = 0; i < _messages.length; i++) {
+        _messages[i] = updated[_messages[i].id] ?? _messages[i];
+      }
     });
   }
 
@@ -429,59 +425,26 @@ class _ConversationDetailScreenState
       final list = (data['messages'] as List<dynamic>?) ?? [];
       final raw =
           list.map((e) => Message.fromJson(e as Map<String, dynamic>)).toList();
-      // Same decryption pass as the initial-load provider.
-      final ownId = ref.read(authProvider).user?.id;
-      final newMessages = ownId == null
-          ? raw
-          : await _decryptMessages(
-              raw,
-              ref.read(signalClientProvider),
-              ref.read(keyStorageProvider),
-              ownId,
-            );
-
+      final result = await ref.read(messageDecryptorProvider)?.decrypt(raw);
+      if (!mounted) return;
       setState(() {
-        _messages.addAll(newMessages);
+        _messages.addAll(result?.messages ?? raw);
+        _changedPeople.addAll(result?.changedSenders ?? const {});
         // Cursor must be a timestamp — server expects $2::timestamptz.
-        _beforeCursor = newMessages.isNotEmpty
-            ? newMessages.last.createdAt.toUtc().toIso8601String()
+        _beforeCursor = raw.isNotEmpty
+            ? raw.last.createdAt.toUtc().toIso8601String()
             : null;
-        _hasMore = newMessages.length >= 20;
+        _hasMore = raw.length >= 20;
         _loadingMore = false;
       });
+      if (result?.gotGroupKey ?? false) await _retryUnreadable();
     } catch (_) {
+      if (!mounted) return;
       setState(() => _loadingMore = false);
     }
   }
 
-  Future<Map<String, dynamic>> _fetchKeyBundle(String peerUserId) async {
-    final api = ref.read(apiServiceProvider);
-    return api.getUserKeyBundle(peerUserId);
-  }
-
-  Future<StartSessionOutcome?> _ensurePeerSession(
-    SignalClient signal,
-    String ownId,
-    String peerId,
-  ) async {
-    final outcome = await signal.ensureSessionWithPeer(ownId, peerId, () async {
-      final bundleJson = await _fetchKeyBundle(peerId);
-      return PeerKeyBundle.fromServerJson(bundleJson);
-    },
-        fetchIdentity: () =>
-            ref.read(apiServiceProvider).getUserKeyIdentity(peerId));
-    if (outcome?.identityChanged == true) {
-      await _refreshPeerIdentityBanner();
-    }
-    return outcome;
-  }
-
   bool _messagingReady() {
-    final id = _convId;
-    if (id != null &&
-        ref.read(conversationProvider(id)).value?.isE2ee == false) {
-      return true;
-    }
     if (ref.read(authProvider).keyRegistrationStatus ==
         KeyRegistrationStatus.ready) {
       return true;
@@ -522,63 +485,13 @@ class _ConversationDetailScreenState
         setState(() => _materializedId = conv.id);
       }
 
-      // Branch on conversation.is_e2ee × type. Three paths:
-      //   direct + E2EE → 1:1 Double Ratchet (Phase 1e).
-      //   group  + E2EE → Sender Keys with SKDM distribution (Phase 1f).
-      //   anything else → legacy plaintext.
-      //
-      // `await` the provider future rather than using valueOrNull —
-      // if the user taps send before the provider resolves, a null
-      // conv would silently fall through to the plaintext path and
-      // get 400'd by the server on an E2EE conversation.
       final conv = await ref.read(conversationProvider(convId!).future);
-
-      Message message;
-      if (conv.isE2ee && conv.type == 'direct') {
-        final ownId = ref.read(authProvider).user!.id;
-        final peerId = conv.otherUserId!;
-        final signal = ref.read(signalClientProvider);
-
-        // First message to this peer: fetch their bundle and build a
-        // session. The server atomically consumes one OTPK + one
-        // Kyber prekey on the fetch, so this is one-shot.
-        await _ensurePeerSession(signal, ownId, peerId);
-
-        // Wrap the plaintext in the versioned JSON envelope so the
-        // recipient can distinguish text vs image payloads. Pre-
-        // Phase-1g messages were raw UTF-8; the decode helper falls
-        // back to that for old rows.
-        final envelope = encodeTextEnvelope(text);
-        final encrypted =
-            await signal.encryptMessageFor(ownId, peerId, envelope);
-
-        final data = await api.sendMessage(
-          convId,
-          ciphertextBase64: base64.encode(encrypted.ciphertext),
-          envelopeType: 'signal_1to1',
-          protocolVersion: encrypted.messageType,
-        );
-        // Stash the plaintext envelope on the local Message so the
-        // UI renders it immediately, AND persist it keyed by the
-        // server-assigned message id. On a later re-fetch we re-
-        // hydrate from storage (Double Ratchet is one-way; we can't
-        // decrypt our own outgoing envelope after the fact).
-        final raw = Message.fromJson(data as Map<String, dynamic>);
-        final envelopeText = utf8.decode(envelope);
-        await ref.read(keyStorageProvider).savePlaintext(raw.id, envelopeText);
-        message = _applyEnvelope(raw, envelopeText);
-      } else if (conv.isE2ee && conv.type == 'group') {
-        final envelope = encodeTextEnvelope(text);
-        final raw = await _sendGroupE2eeEnvelope(
-          convId: convId,
-          envelope: envelope,
-        );
-        final envelopeText = utf8.decode(envelope);
-        await ref.read(keyStorageProvider).savePlaintext(raw.id, envelopeText);
-        message = _applyEnvelope(raw, envelopeText);
-      } else {
-        final data = await api.sendMessage(convId, body: text);
-        message = Message.fromJson(data as Map<String, dynamic>);
+      final message = await _send(conv, encodeTextEnvelope(text));
+      if (!mounted) return;
+      if (message == null) {
+        setState(() => _sending = false);
+        _keepDraft(text);
+        return;
       }
       setState(() {
         _messages.insert(0, message);
@@ -593,128 +506,23 @@ class _ConversationDetailScreenState
         ref.invalidate(conversationsProvider);
       }
     } catch (e, st) {
-      debugPrint('[send] failed: $e\n$st');
+      debugPrint('[send] failed: ${e.runtimeType}\n$st');
+      if (!mounted) return;
       setState(() => _sending = false);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Send failed: $e'),
-            duration: const Duration(seconds: 8),
-          ),
-        );
-      }
+      _keepDraft(text);
+      _showNotice(_sendError(e));
     }
   }
 
-  /// Phase 1f: sends an arbitrary encoded envelope (text or image)
-  /// as an E2EE group message. Handles first-send SKDM distribution
-  /// — if we don't yet have a sender-key chain for this group,
-  /// generate one, 1:1-encrypt the resulting SKDM to every OTHER
-  /// member, then group-encrypt the envelope and POST it.
-  ///
-  /// Pairwise 1:1 sessions are established as-needed by fetching
-  /// each member's key bundle; a user creating a 10-person E2EE
-  /// group incurs up to 9 keybundle fetches on their first send.
-  ///
-  /// Returns the server Message row (fresh id, created_at). Caller
-  /// is responsible for caching the plaintext envelope via
-  /// KeyStorage.savePlaintext and inserting the applied Message
-  /// into `_messages` — keeps this helper agnostic to payload type.
-  Future<Message> _sendGroupE2eeEnvelope({
-    required String convId,
-    required Uint8List envelope,
-  }) async {
-    final ownId = ref.read(authProvider).user!.id;
-    final signal = ref.read(signalClientProvider);
-    final api = ref.read(apiServiceProvider);
-    final currentConv =
-        Conversation.fromJson(await api.getConversationById(convId));
-    if (!currentConv.isE2ee || currentConv.type != 'group') {
-      throw StateError('conversation is no longer an E2EE group');
-    }
-
-    // Step 1: make sure we have a sender-key chain AT THE CURRENT
-    // CONVERSATION EPOCH. ensureOwnGroupSenderKey handles three
-    // cases: (1) no record yet → generate, return SKDM. (2) record
-    // matches epoch → null. (3) record is stale (membership changed
-    // server-side and epoch bumped) → rotate, return fresh SKDM.
-    //
-    // Passing `conv.epoch` forces a rotation on add-member and
-    // remove-member without any extra state tracking on the caller
-    // side — the server owns the "what's the current membership
-    // generation" truth.
-    final skdm = await signal.ensureOwnGroupSenderKey(
-      ownUserId: ownId,
-      conversationId: convId,
-      currentEpoch: currentConv.epoch,
-    );
-
-    // Step 2: distribute the SKDM if we just generated one.
-    if (skdm != null) {
-      final members = currentConv.members ?? const <User>[];
-      if (members.isEmpty) {
-        // Defensive — /conversations/:id should always return the
-        // member list for a group, but don't proceed silently if
-        // something went wrong upstream. Better to surface than to
-        // send a group ciphertext nobody can decrypt.
-        throw StateError(
-          'group has no members in conv response; cannot distribute SKDM',
-        );
-      }
-      for (final m in members) {
-        if (m.id == ownId) continue;
-
-        // Ensure a 1:1 session with this member. If we've never
-        // messaged them directly, this pays one keybundle fetch.
-        await _ensurePeerSession(signal, ownId, m.id);
-
-        final skdmEnvelope = encodeGroupSkdmEnvelope(
-          groupConversationId: convId,
-          skdmBytes: skdm,
-        );
-        final encrypted = await signal.encryptMessageFor(
-          ownId,
-          m.id,
-          skdmEnvelope,
-        );
-        await api.sendMessage(
-          convId,
-          ciphertextBase64: base64.encode(encrypted.ciphertext),
-          envelopeType: 'signal_skdm',
-          protocolVersion: encrypted.messageType,
-          recipientId: m.id,
-        );
-      }
-    }
-
-    // Step 3: group-encrypt the envelope under our sender-key chain.
-    final ciphertext = await signal.encryptGroupMessage(
-      ownUserId: ownId,
-      conversationId: convId,
-      plaintext: envelope,
-    );
-
-    // Step 4: POST as signal_group. protocol_version is set to 1 as
-    // a placeholder — Sender Key messages don't have the PKM/Whisper
-    // split that 1:1 does, but the server's schema requires *some*
-    // value and future protocol revisions may use this field.
-    final data = await api.sendMessage(
-      convId,
-      ciphertextBase64: base64.encode(ciphertext),
-      envelopeType: 'signal_group',
-      protocolVersion: 1,
-      conversationEpoch: currentConv.epoch,
-    );
-    return Message.fromJson(data as Map<String, dynamic>);
+  void _keepDraft(String text) {
+    if (_messageController.text.isEmpty) _messageController.text = text;
   }
 
   /// Phase 1g + 1f: E2EE image send. Works for direct (Double
   /// Ratchet) and group (Sender Keys) conversations — the attachment
   /// blob encryption is identical either way (fresh ChaCha20-Poly1305
   /// file key + private-bucket PUT); only the envelope wrapping that
-  /// carries the file key + blob reference differs. Dispatches to
-  /// `_sendGroupE2eeEnvelope` for groups, inlines Double Ratchet
-  /// encrypt for directs.
+  /// carries the file key + blob reference differs.
   Future<void> _sendImageAttachment() async {
     if (_sending) return;
     if (!_messagingReady()) return;
@@ -722,14 +530,7 @@ class _ConversationDetailScreenState
     if (convId == null) return;
 
     final conv = ref.read(conversationProvider(convId)).value;
-    if (conv == null || !conv.isE2ee) {
-      return; // legacy plaintext conversations don't get the button
-    }
-    final ownId = ref.read(authProvider).user?.id;
-    if (ownId == null) return;
-    final isGroup = conv.type == 'group';
-    final peerId = conv.otherUserId;
-    if (!isGroup && peerId == null) return;
+    if (conv == null) return;
 
     // Dismiss the keyboard *before* the picker presents. On iPad this
     // noticeably reduces the "content-behind-picker flicker": without
@@ -786,64 +587,25 @@ class _ConversationDetailScreenState
       );
       final envelope = encodeImageEnvelope(attachmentRef);
 
-      Message raw;
-      if (isGroup) {
-        // Group E2EE image: reuse the same helper that sends text
-        // group messages. It handles sender-key chain creation +
-        // SKDM distribution to any members we haven't sent to yet.
-        raw = await _sendGroupE2eeEnvelope(
-          convId: convId,
-          envelope: envelope,
-        );
-      } else {
-        // Direct E2EE image — 1:1 Double Ratchet path.
-        await _ensurePeerSession(signal, ownId, peerId!);
-
-        final encrypted =
-            await signal.encryptMessageFor(ownId, peerId, envelope);
-        final data = await api.sendMessage(
-          convId,
-          ciphertextBase64: base64.encode(encrypted.ciphertext),
-          envelopeType: 'signal_1to1',
-          protocolVersion: encrypted.messageType,
-        );
-        raw = Message.fromJson(data as Map<String, dynamic>);
+      final message = await _send(conv, envelope);
+      if (!mounted) return;
+      if (message == null) {
+        setState(() => _sending = false);
+        return;
       }
 
-      final envelopeText = utf8.decode(envelope);
-      await ref.read(keyStorageProvider).savePlaintext(raw.id, envelopeText);
-
-      // Local Message already has the bytes we just encrypted —
-      // show them immediately rather than round-tripping a
-      // download + decrypt.
-      final local = _applyEnvelope(raw, envelopeText).withAttachmentBytes(
-        imageBytes,
-      );
+      // Show the bytes we just encrypted rather than downloading them again.
+      final local = message.withAttachmentBytes(imageBytes);
       setState(() {
         _messages.insert(0, local);
         _sending = false;
       });
     } catch (e, st) {
-      debugPrint('[send-image] failed: $e\n$st');
+      debugPrint('[send-image] failed: ${e.runtimeType}\n$st');
+      if (!mounted) return;
       setState(() => _sending = false);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Image send failed: $e')),
-        );
-      }
+      _showNotice(_sendError(e));
     }
-  }
-
-  /// Whether the current conversation is an E2EE thread — gates the
-  /// attach button. Phase 1g shipped direct E2EE attachments; Phase
-  /// 1f extended the same path to groups via Sender Keys. Legacy
-  /// plaintext conversations hide the button because image send is
-  /// E2EE-only (the `dm-attachments` bucket is private + presigned).
-  bool _isE2ee() {
-    final convId = _convId;
-    if (convId == null) return false;
-    final conv = ref.read(conversationProvider(convId)).value;
-    return conv != null && conv.isE2ee;
   }
 
   String _mimeForPath(String path) {
@@ -929,10 +691,16 @@ class _ConversationDetailScreenState
             _messages
               ..clear()
               ..addAll(result.messages);
-            _beforeCursor = result.messages.isNotEmpty
-                ? result.messages.last.createdAt.toUtc().toIso8601String()
-                : null;
-            _hasMore = result.messages.length >= 20;
+            _changedPeople
+              ..clear()
+              ..addAll(result.changedSenders);
+            if (_peerIdentity?.needsConfirmation ?? false) {
+              final peerId =
+                  ref.read(conversationProvider(convId)).value?.otherUserId;
+              if (peerId != null) _changedPeople.add(peerId);
+            }
+            _beforeCursor = result.oldestLoaded?.toUtc().toIso8601String();
+            _hasMore = result.hasMore;
             _hasOlderMessages = result.hasOlderMessages;
             _providerSeeded = true;
           });
@@ -961,7 +729,12 @@ class _ConversationDetailScreenState
       ),
       body: Column(
         children: [
-          if (_peerIdentity?.showChangeBanner ?? false)
+          if (_changedPeople.isNotEmpty)
+            _SetupChangedBanner(
+              names: _namesOf(_changedPeople),
+              onReview: () => _confirmChanged({..._changedPeople}),
+            )
+          else if (_peerIdentity?.showChangeBanner ?? false)
             _IdentityChangeBanner(
               displayName: convo.value?.otherDisplayName ?? 'This person',
               onDismiss: _dismissIdentityChange,
@@ -987,12 +760,11 @@ class _ConversationDetailScreenState
                     if (!mounted || _providerSeeded) return;
                     setState(() {
                       _providerSeeded = true;
-                      if (loaded.isNotEmpty) {
-                        _messages.addAll(loaded);
-                        _beforeCursor =
-                            loaded.last.createdAt.toUtc().toIso8601String();
-                        _hasMore = loaded.length >= 20;
-                      }
+                      _messages.addAll(loaded);
+                      _changedPeople.addAll(result.changedSenders);
+                      _beforeCursor =
+                          result.oldestLoaded?.toUtc().toIso8601String();
+                      _hasMore = result.hasMore;
                       _hasOlderMessages = result.hasOlderMessages;
                     });
                   });
@@ -1055,17 +827,8 @@ class _ConversationDetailScreenState
               overflow: TextOverflow.ellipsis,
             ),
           ),
-          if (c.isE2ee) ...[
-            const SizedBox(width: 6),
-            Tooltip(
-              message: 'End-to-end encrypted',
-              child: Icon(
-                Icons.lock_rounded,
-                size: 14,
-                color: AppColors.of(context).textTertiary,
-              ),
-            ),
-          ],
+          const SizedBox(width: 6),
+          const _EncryptedLock(),
         ],
       );
     }
@@ -1088,10 +851,19 @@ class _ConversationDetailScreenState
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  c.name ?? 'Group',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        c.name ?? 'Group',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    const _EncryptedLock(),
+                  ],
                 ),
                 Text(
                   '${(c.members ?? []).length} members',
@@ -1630,9 +1402,20 @@ class _ConversationDetailScreenState
       ref.read(authProvider).user?.subscriptionStatus,
     );
     final showBanner = _hasOlderMessages && isFree && !_hasMore;
+    final conversation = ref.read(conversationProvider(_convId!)).value;
+    final isGroup = conversation?.isGroup ?? false;
+
+    // Sits just below the newest unencrypted message. When that message is
+    // too old to be shown, it goes above everything that is.
+    final newestPlain =
+        messages.indexWhere((message) => !message.isEncryptedEnvelope);
+    final markerIndex = newestPlain >= 0
+        ? newestPlain
+        : conversation?.lastUnencryptedAt != null && !_hasMore
+            ? messages.length
+            : null;
+    final rows = messages.length + (markerIndex == null ? 0 : 1);
     final extraItems = (_loadingMore ? 1 : 0) + (showBanner ? 1 : 0);
-    final isGroup =
-        ref.read(conversationProvider(_convId!)).value?.isGroup ?? false;
 
     // RepaintBoundary isolates the message area's paint layer so
     // transient MediaQuery / safe-area changes during iPad modal
@@ -1646,10 +1429,10 @@ class _ConversationDetailScreenState
         controller: _scrollController,
         reverse: true,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        itemCount: messages.length + extraItems,
-        itemBuilder: (context, index) {
+        itemCount: rows + extraItems,
+        itemBuilder: (context, row) {
           // Loading indicator at the very end (oldest)
-          if (_loadingMore && index == messages.length + extraItems - 1) {
+          if (_loadingMore && row == rows + extraItems - 1) {
             return const Padding(
               padding: EdgeInsets.all(16),
               child: LoadingIndicator(),
@@ -1657,10 +1440,13 @@ class _ConversationDetailScreenState
           }
 
           // Paywall banner after all messages (at the "top" visually)
-          if (showBanner && index == messages.length) {
+          if (showBanner && row == rows) {
             return const PaywallBanner();
           }
 
+          if (row == markerIndex) return const _EncryptionStartedMarker();
+          final index =
+              markerIndex != null && row > markerIndex ? row - 1 : row;
           final message = messages[index];
           final isOwn = message.senderId == currentUserId;
 
@@ -1714,10 +1500,7 @@ class _ConversationDetailScreenState
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           child: Row(
             children: [
-              // Attach button — only on direct E2EE conversations for
-              // now (Phase 1g). Hidden on legacy + group until
-              // Sender Keys + legacy-thread policy are decided.
-              if (_isE2ee()) ...[
+              if (!_isDraft) ...[
                 SizedBox(
                   width: 36,
                   height: 36,
@@ -1994,6 +1777,70 @@ class _MessageBubble extends StatelessWidget {
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EncryptedLock extends StatelessWidget {
+  const _EncryptedLock();
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+        message: 'End-to-end encrypted',
+        child: Icon(
+          Icons.lock_rounded,
+          size: 14,
+          color: AppColors.of(context).textTertiary,
+          semanticLabel: 'End-to-end encrypted',
+        ),
+      );
+}
+
+class _EncryptionStartedMarker extends StatelessWidget {
+  const _EncryptionStartedMarker();
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 12),
+        child: Text(
+          'Earlier messages weren’t end-to-end encrypted',
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: AppColors.of(context).textTertiary,
+              ),
+        ),
+      );
+}
+
+/// Shown while someone's new messaging setup hasn't been accepted yet.
+class _SetupChangedBanner extends StatelessWidget {
+  const _SetupChangedBanner({required this.names, required this.onReview});
+
+  final String names;
+  final VoidCallback onReview;
+
+  @override
+  Widget build(BuildContext context) {
+    final warn = Colors.amber.shade700;
+    return Container(
+      color: warn.withValues(alpha: 0.12),
+      padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
+      child: Row(
+        children: [
+          Icon(Icons.shield_moon_outlined, size: 18, color: warn),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '$names set up messaging again. New messages are waiting for '
+              'your OK.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: AppColors.of(context).textPrimary,
+                  ),
+            ),
+          ),
+          TextButton(onPressed: onReview, child: const Text('Review')),
         ],
       ),
     );

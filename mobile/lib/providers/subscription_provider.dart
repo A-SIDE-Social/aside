@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
@@ -248,8 +249,14 @@ class SubscriptionNotifier extends Notifier<SubscriptionState> {
       final api = ref.read(apiServiceProvider);
       await api.addFamilyMember(userId);
       await refreshStatus();
-    } catch (e) {
-      state = state.copyWith(error: 'Failed to add member: $e');
+    } on DioException catch (e) {
+      final data = e.response?.data;
+      final paused = data is Map && data['code'] == 'family_additions_paused';
+      state = state.copyWith(
+          error: paused
+              ? 'Adding family members is paused for now. Everyone already on '
+                  'your plan keeps their access.'
+              : 'Couldn’t add that person. Please try again.');
     }
   }
 

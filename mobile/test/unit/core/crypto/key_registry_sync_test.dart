@@ -3,8 +3,9 @@
 // network). Covers the orchestration logic end to end: bootstrap,
 // replenishment, rotation, reset.
 
-import 'dart:typed_data';
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 import 'package:dio/dio.dart';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -67,11 +68,17 @@ void main() {
     when(() => signal.completePrekeyRecovery()).thenAnswer((_) async {});
     when(() => signal.keyOwner()).thenAnswer((_) async => 'owner');
     when(() => signal.setKeyOwner(any())).thenAnswer((_) async {});
+    when(() => api.deviceKeyStatus()).thenAnswer((_) async => {
+          'identity_key_pub': base64.encode(_fakeBundle().identityPublic),
+          'one_time_prekeys_remaining': 3,
+          'kyber_prekeys_remaining': 1,
+        });
     when(() => signal.currentPublicBundle())
         .thenAnswer((_) async => _fakeBundle());
     when(() => signal.resumeInitialKeys(otpkCount: any(named: 'otpkCount')))
         .thenAnswer((_) async => _fakeBundle());
-    when(() => api.uploadDeviceKeys(any())).thenAnswer((_) async {});
+    when(() => api.uploadDeviceKeys(any()))
+        .thenAnswer((_) async => <String, dynamic>{});
   });
 
   group('ensureKeysInitialized', () {
@@ -94,6 +101,7 @@ void main() {
                   statusCode: 409,
                   data: {'code': 'key_prekey_conflict'}));
         }
+        return <String, dynamic>{};
       });
       expect(await sync.ensureKeysInitialized(ownerUserId: 'owner'), isFalse);
       expect(uploads, 2);
@@ -144,6 +152,7 @@ void main() {
               requestOptions: RequestOptions(path: '/fixture'),
               type: DioExceptionType.receiveTimeout);
         }
+        return <String, dynamic>{};
       });
       await expectLater(sync.ensureKeysInitialized(ownerUserId: 'owner'),
           throwsA(isA<DioException>()));
@@ -202,12 +211,87 @@ void main() {
       });
     }
 
+    group('claiming the registration for this sign-in', () {
+      setUp(() {
+        when(() => signal.hasKeys()).thenAnswer((_) async => true);
+        when(() => api.requestDeviceClaim(
+                ownerUserId: 'owner', identityKey: any(named: 'identityKey')))
+            .thenAnswer((_) async => (challenge: 'Y2g=', registrationId: 'r1'));
+        when(() => signal.signDeviceClaim(
+                userId: 'owner', registrationId: 'r1', challenge: 'Y2g='))
+            .thenAnswer((_) async => Uint8List.fromList([1, 2, 3]));
+        when(() => api.confirmDeviceClaim(
+            ownerUserId: 'owner',
+            challenge: 'Y2g=',
+            signature: 'AQID')).thenAnswer((_) async {});
+      });
+
+      DioException conflict() {
+        final options = RequestOptions(path: '/fixture');
+        return DioException(
+            requestOptions: options,
+            response: Response(
+                requestOptions: options,
+                statusCode: 409,
+                data: {'code': 'key_bundle_conflict'}));
+      }
+
+      test('signs when the server has not checked these keys', () async {
+        when(() => api.uploadDeviceKeys(any()))
+            .thenAnswer((_) async => {'identity_verified': false});
+        await sync.ensureKeysInitialized(ownerUserId: 'owner');
+        verify(() => api.confirmDeviceClaim(
+            ownerUserId: 'owner',
+            challenge: 'Y2g=',
+            signature: 'AQID')).called(1);
+      });
+
+      test('asks nothing more once checked', () async {
+        when(() => api.uploadDeviceKeys(any()))
+            .thenAnswer((_) async => {'identity_verified': true});
+        await sync.ensureKeysInitialized(ownerUserId: 'owner');
+        verifyNever(() => api.requestDeviceClaim(
+            ownerUserId: any(named: 'ownerUserId'),
+            identityKey: any(named: 'identityKey')));
+      });
+
+      test('moves the same keys to a new sign-in without a recovery', () async {
+        var uploads = 0;
+        when(() => api.uploadDeviceKeys(any())).thenAnswer((_) async {
+          if (++uploads == 1) throw conflict();
+          return {'identity_verified': true};
+        });
+        await sync.ensureKeysInitialized(ownerUserId: 'owner');
+        expect(uploads, 2);
+        verifyNever(() => signal.wipeKeys());
+      });
+
+      test('a failed signature leaves working keys alone', () async {
+        when(() => signal.signDeviceClaim(
+                userId: any(named: 'userId'),
+                registrationId: any(named: 'registrationId'),
+                challenge: any(named: 'challenge')))
+            .thenThrow(StateError('native'));
+        when(() => api.uploadDeviceKeys(any()))
+            .thenAnswer((_) async => {'identity_verified': false});
+        await sync.ensureKeysInitialized(ownerUserId: 'owner');
+        verify(() => signal.setKeyOwner('owner')).called(greaterThan(0));
+
+        // The original conflict is reported, so recovery is still offered.
+        when(() => api.uploadDeviceKeys(any())).thenThrow(conflict());
+        await expectLater(sync.ensureKeysInitialized(ownerUserId: 'owner'),
+            throwsA(isA<DioException>()));
+        verifyNever(() => signal.wipeKeys());
+      });
+    });
+
     test('generates + uploads when no keys exist', () async {
       final bundle = _fakeBundle();
       when(() => signal.hasKeys()).thenAnswer((_) async => false);
       when(() => signal.generateInitialKeys(otpkCount: any(named: 'otpkCount')))
           .thenAnswer((_) async => bundle);
-      when(() => api.uploadDeviceKeys(any())).thenAnswer((_) async {});
+      when(() => api.uploadDeviceKeys(any()))
+          .thenAnswer((_) async => <String, dynamic>{});
 
       final created = await sync.ensureKeysInitialized(ownerUserId: 'owner');
 
@@ -256,7 +340,8 @@ void main() {
       when(() => signal.hasKeys()).thenAnswer((_) async => false);
       when(() => signal.generateInitialKeys(otpkCount: any(named: 'otpkCount')))
           .thenAnswer((_) async => _fakeBundle(otpkCount: 3));
-      when(() => api.uploadDeviceKeys(any())).thenAnswer((_) async {});
+      when(() => api.uploadDeviceKeys(any()))
+          .thenAnswer((_) async => <String, dynamic>{});
 
       await sync.ensureKeysInitialized(ownerUserId: 'owner', otpkCount: 25);
 
@@ -282,6 +367,7 @@ void main() {
               requestOptions: RequestOptions(path: '/fixture'),
               type: DioExceptionType.receiveTimeout);
         }
+        return <String, dynamic>{};
       });
       await expectLater(sync.ensureKeysInitialized(ownerUserId: 'owner'),
           throwsA(isA<DioException>()));
@@ -294,12 +380,12 @@ void main() {
 
     test('coalesces concurrent bootstrap calls', () async {
       when(() => signal.hasKeys()).thenAnswer((_) async => true);
-      final uploaded = Completer<void>();
+      final uploaded = Completer<Map<String, dynamic>>();
       when(() => api.uploadDeviceKeys(any()))
           .thenAnswer((_) => uploaded.future);
       final first = sync.ensureKeysInitialized(ownerUserId: 'owner');
       final second = sync.ensureKeysInitialized(ownerUserId: 'owner');
-      uploaded.complete();
+      uploaded.complete({});
       await Future.wait([first, second]);
       verify(() => api.uploadDeviceKeys(any())).called(1);
     });
@@ -332,6 +418,7 @@ void main() {
       when(() => api.uploadDeviceKeys(any())).thenAnswer((invocation) async {
         expect((invocation.positionalArguments.single as Map)['existing_only'],
             isTrue);
+        return <String, dynamic>{};
       });
       await sync.ensureKeysInitialized(ownerUserId: 'owner');
       verifyInOrder([
@@ -381,6 +468,7 @@ void main() {
                   statusCode: 400,
                   data: {'code': 'key_bundle_incomplete'}));
         }
+        return <String, dynamic>{};
       });
       await sync.ensureKeysInitialized(ownerUserId: 'owner');
       expect(calls, 2);
@@ -397,10 +485,12 @@ void main() {
       when(() => signal.replenishOneTimePreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => ++otpkCalls == 1 ? fresh : []);
       when(() => signal.replenishKyberPreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async {
         if (++kyberCalls == 1) throw StateError('Storage unavailable');
         return [];
@@ -432,10 +522,12 @@ void main() {
       when(() => signal.replenishOneTimePreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => const []);
       when(() => signal.replenishKyberPreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => const []);
 
       final result = await sync.replenishIfNeeded();
@@ -471,10 +563,12 @@ void main() {
       when(() => signal.replenishOneTimePreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => freshOtpks);
       when(() => signal.replenishKyberPreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => freshKyber);
       when(() => api.replenishPreKeys(
             ownerUserId: any(named: 'ownerUserId'),
@@ -516,6 +610,7 @@ void main() {
       when(() => signal.replenishOneTimePreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => [
             PublicOneTimePreKey(
               id: 1,
@@ -525,6 +620,7 @@ void main() {
       when(() => signal.replenishKyberPreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => const []);
       when(() => api.replenishPreKeys(
             ownerUserId: any(named: 'ownerUserId'),
@@ -552,10 +648,12 @@ void main() {
       when(() => signal.replenishOneTimePreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => const []);
       when(() => signal.replenishKyberPreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => const []);
 
       await sync.replenishIfNeeded(
@@ -565,10 +663,10 @@ void main() {
         kyberBatchSize: 10,
       );
 
-      verify(() => signal.replenishOneTimePreKeys(threshold: 5, batchSize: 50))
-          .called(1);
-      verify(() => signal.replenishKyberPreKeys(threshold: 2, batchSize: 10))
-          .called(1);
+      verify(() => signal.replenishOneTimePreKeys(
+          remaining: 3, threshold: 5, batchSize: 50)).called(1);
+      verify(() => signal.replenishKyberPreKeys(
+          remaining: 1, threshold: 2, batchSize: 10)).called(1);
     });
 
     test('retains and retries the same private prekeys after an upload failure',
@@ -589,10 +687,12 @@ void main() {
       when(() => signal.replenishOneTimePreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => freshOtpks);
       when(() => signal.replenishKyberPreKeys(
             threshold: any(named: 'threshold'),
             batchSize: any(named: 'batchSize'),
+            remaining: any(named: 'remaining'),
           )).thenAnswer((_) async => freshKyber);
       when(() => api.replenishPreKeys(
             ownerUserId: any(named: 'ownerUserId'),
@@ -619,10 +719,12 @@ void main() {
       await sync.replenishIfNeeded();
       verify(() => signal.replenishOneTimePreKeys(
           threshold: any(named: 'threshold'),
-          batchSize: any(named: 'batchSize'))).called(1);
+          batchSize: any(named: 'batchSize'),
+          remaining: any(named: 'remaining'))).called(1);
       verify(() => signal.replenishKyberPreKeys(
           threshold: any(named: 'threshold'),
-          batchSize: any(named: 'batchSize'))).called(1);
+          batchSize: any(named: 'batchSize'),
+          remaining: any(named: 'remaining'))).called(1);
     });
   });
 
@@ -648,7 +750,7 @@ void main() {
   group('resetKeys', () {
     test('waits for pending registration before revoking and wiping', () async {
       when(() => signal.hasKeys()).thenAnswer((_) async => true);
-      final upload = Completer<void>();
+      final upload = Completer<Map<String, dynamic>>();
       when(() => api.uploadDeviceKeys(any())).thenAnswer((_) => upload.future);
       when(() => api.revokeDeviceKeys()).thenAnswer((_) async {});
       when(() => signal.wipeKeys()).thenAnswer((_) async {});
@@ -658,7 +760,7 @@ void main() {
       verifyNever(() => api.revokeDeviceKeys());
       await expectLater(
           sync.ensureKeysInitialized(ownerUserId: 'owner'), throwsStateError);
-      upload.complete();
+      upload.complete({});
       await Future.wait([registration, reset]);
       verifyInOrder([
         () => api.uploadDeviceKeys(any()),
