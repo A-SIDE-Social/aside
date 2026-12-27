@@ -41,7 +41,7 @@ server.listen(config.port, async () => {
   // Seed a reusable dev invite code so registration is easy during development.
   // The code "testinvite0000" is recreated on every startup if it doesn't
   // already exist.
-  if (config.nodeEnv === 'development' || config.devOtp) {
+  if (config.nodeEnv === 'development') {
     try {
       // Ensure a sentinel system user exists to own the dev invite.
       // The display_name 'System' shows up nowhere user-facing because

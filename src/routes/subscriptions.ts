@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { query } from '../db/pool';
 import { config } from '../config';
-import { FAMILY_MAX_MEMBERS, REVENUECAT_ENTITLEMENT, PROMO_DURATIONS } from '../constants';
-import { asyncHandler, resolveMediaUrl } from '../helpers';
+import { FAMILY_MAX_MEMBERS, REVENUECAT_ENTITLEMENT, PROMO_DURATIONS, effectiveSubscriptionStatus } from '../constants';
+import { asyncHandler, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 
 const router = Router();
@@ -38,7 +38,7 @@ router.get(
         [user.family_group_id],
       );
       for (const m of members) {
-        if (m.avatar_url) m.avatar_url = resolveMediaUrl(m.avatar_url, req);
+        if (m.avatar_url) m.avatar_url = resolveAvatarUrl(m.avatar_url, req);
       }
 
       // Fetch owner info
@@ -47,7 +47,7 @@ router.get(
         [user.family_owner_id],
       );
       const owner = ownerRows[0];
-      if (owner?.avatar_url) owner.avatar_url = resolveMediaUrl(owner.avatar_url, req);
+      if (owner?.avatar_url) owner.avatar_url = resolveAvatarUrl(owner.avatar_url, req);
 
       family = {
         id: user.family_group_id,
@@ -61,7 +61,8 @@ router.get(
 
     res.json({
       subscription: {
-        status: user.subscription_status,
+        status: effectiveSubscriptionStatus(user.subscription_status, user.subscription_period_end),
+        cancels_at_period_end: user.subscription_status === 'cancelled',
         plan: user.subscription_plan,
         period_end: user.subscription_period_end,
         family,
@@ -75,75 +76,10 @@ router.get(
 // ---------------------------------------------------------------------------
 router.post(
   '/family/members',
-  asyncHandler(async (req: any, res: any) => {
-    const ownerId = req.user!.userId;
-    const { user_id: targetUserId } = req.body;
-
-    if (!targetUserId) throw new AppError(400, 'user_id is required');
-    if (targetUserId === ownerId) throw new AppError(400, 'Cannot add yourself');
-
-    // Verify caller has active family plan
-    const { rows: ownerRows } = await query(
-      'SELECT subscription_status, subscription_plan, family_group_id FROM users WHERE id = $1',
-      [ownerId],
-    );
-    if (ownerRows.length === 0) throw new AppError(404, 'User not found');
-    const owner = ownerRows[0];
-
-    if (owner.subscription_plan !== 'pro_family') {
-      throw new AppError(403, 'Family plan required to add members');
-    }
-    if (owner.subscription_status !== 'active') {
-      throw new AppError(403, 'Active subscription required');
-    }
-
-    // Create family group if it doesn't exist
-    let groupId = owner.family_group_id;
-    if (!groupId) {
-      const { rows: newGroup } = await query(
-        'INSERT INTO family_groups (owner_id) VALUES ($1) RETURNING id',
-        [ownerId],
-      );
-      groupId = newGroup[0].id;
-      await query(
-        'UPDATE users SET family_group_id = $2 WHERE id = $1',
-        [ownerId, groupId],
-      );
-    }
-
-    // Check member count
-    const { rows: countRows } = await query(
-      'SELECT COUNT(*)::int AS count FROM users WHERE family_group_id = $1',
-      [groupId],
-    );
-    if (countRows[0].count >= FAMILY_MAX_MEMBERS) {
-      throw new AppError(400, `Family group is full (max ${FAMILY_MAX_MEMBERS} members)`);
-    }
-
-    // Verify target user exists and is not in another family
-    const { rows: targetRows } = await query(
-      'SELECT id, family_group_id FROM users WHERE id = $1',
-      [targetUserId],
-    );
-    if (targetRows.length === 0) throw new AppError(404, 'User not found');
-    if (targetRows[0].family_group_id && targetRows[0].family_group_id !== groupId) {
-      throw new AppError(400, 'User is already in another family group');
-    }
-    if (targetRows[0].family_group_id === groupId) {
-      throw new AppError(400, 'User is already in your family group');
-    }
-
-    // Add member
-    await query(
-      `UPDATE users SET family_group_id = $2,
-                       subscription_status = 'active',
-                       subscription_plan = 'pro_family',
-                       updated_at = NOW()
-       WHERE id = $1`,
-      [targetUserId, groupId],
-    );
-
-    res.json({ status: 'added' });
+  asyncHandler(async () => {
+    // TODO: bring back as invitations. This overwrote the target's own plan.
+    throw new AppError(503, 'Adding family members is paused while we build invitations.',
+      undefined, 'family_additions_paused');
   }),
 );
 

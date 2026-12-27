@@ -27,7 +27,7 @@ describe('User deletion policy', () => {
         ORDER BY tc.table_name, kcu.column_name`,
     );
 
-    expect(rows).toHaveLength(34);
+    expect(rows).toHaveLength(36);
     expect(rows).toContainEqual({
       table_name: 'post_voice_captions',
       column_name: 'uploaded_by_user_id',
@@ -236,6 +236,7 @@ describe('User deletion policy', () => {
   });
 
   test('direct SQL deletion durably queues every attributable storage object', async () => {
+    await query('DELETE FROM media_deletion_queue');
     const { user } = await createTestUser();
     const { user: peer } = await createTestUser();
     await query('UPDATE users SET avatar_url = $1 WHERE id = $2', ['avatars/direct.jpg', user.id]);
@@ -286,6 +287,9 @@ describe('User deletion policy', () => {
       'stories/direct.jpg',
       'thumbs/direct.jpg',
     ]);
+    // everything else has no recorded uploader
+    const { rows: ready } = await query('SELECT object_key FROM media_deletion_queue WHERE not_before <= now()');
+    expect(ready).toEqual([{ object_key: 'dm/direct' }]);
   });
 
   test('failure rolls back group handoff and user deletion together', async () => {

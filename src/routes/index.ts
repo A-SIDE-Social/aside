@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { config } from '../config';
 import { authenticate } from '../middleware/auth';
 import { deviceRevokeLimit, writeLimit } from '../middleware/rateLimit';
 import authRouter from './auth';
@@ -30,7 +31,8 @@ router.use('/partner-offers', partnerOffersRouter);
 router.use('/auth', authRouter);
 router.use('/invites', invitesRouter); // has its own auth per-route (validate is public)
 router.use('/webhooks', webhooksRouter); // RevenueCat server-to-server, auth via shared secret
-router.use('/', uploadsRouter); // dev upload/serve — no auth, like S3 presigned URLs
+// dev upload/serve — no auth, like S3 presigned URLs
+if (config.nodeEnv === 'development' || config.nodeEnv === 'test') router.use('/', uploadsRouter);
 
 // Authenticated routes
 router.use('/users', authenticate, usersRouter);

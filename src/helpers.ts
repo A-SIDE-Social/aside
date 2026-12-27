@@ -1,7 +1,9 @@
 import { query } from './db/pool';
 import { config } from './config';
+import { effectiveSubscriptionStatus } from './constants';
 import { resolveStorageUrl, storageKeyFromUrl } from './storage';
 import { AppError } from './middleware/errorHandler';
+import { isAvatarKey } from './lib/mediaOwnership';
 
 /**
  * Parse a `before=` pagination cursor. Cursors are ISO-8601 timestamps
@@ -68,13 +70,27 @@ export function resolveMediaUrl(key: string, req: any): string {
   return resolveStorageUrl(key);
 }
 
+/** Like resolveMediaUrl, but null for anything that isn't an avatar object. */
+export function resolveAvatarUrl(value: string | null | undefined, req: any): string | null {
+  if (!value) return null;
+  const key = /^https?:\/\//i.test(value) ? storageKeyFromUrl(value) : value;
+  return isAvatarKey(key) ? resolveMediaUrl(key, req) : null;
+}
+
+export function presentOwnAccount(user: any, req: any): any {
+  user.avatar_url = resolveAvatarUrl(user.avatar_url, req);
+  user.subscription_status = effectiveSubscriptionStatus(user.subscription_status, user.subscription_period_end);
+  return user;
+}
+
 /** Look up a user's subscription_status for plan-gating. */
 export async function getUserSubscriptionStatus(userId: string): Promise<string> {
   const { rows } = await query(
-    'SELECT subscription_status FROM users WHERE id = $1',
+    'SELECT subscription_status, subscription_period_end FROM users WHERE id = $1',
     [userId],
   );
-  return rows[0]?.subscription_status ?? 'expired';
+  return rows[0]
+    ? effectiveSubscriptionStatus(rows[0].subscription_status, rows[0].subscription_period_end) : 'expired';
 }
 
 /** Resolve media_url and thumbnail_url for all media items attached to posts. */
@@ -89,7 +105,7 @@ export function resolvePostMedia(posts: any[], req: any): void {
       }
     }
     if (post.avatar_url) {
-      post.avatar_url = resolveMediaUrl(post.avatar_url, req);
+      post.avatar_url = resolveAvatarUrl(post.avatar_url, req);
     }
   }
 }

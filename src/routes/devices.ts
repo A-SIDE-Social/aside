@@ -9,11 +9,26 @@ import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import { requestEmailOtp, verifyEmailOtp } from '../services/emailOtp';
 import { authLimit } from '../middleware/rateLimit';
+import { verifyIdentitySignature } from '../lib/identitySignature';
+import { sendMessagingChangedEmail } from '../email';
 
 const router = Router();
 
 function keyConflict(): AppError {
   return new AppError(409, 'An active encryption key set differs from this device. Recovery requires an explicit device change.', 'key_identity_conflict', 'key_bundle_conflict');
+}
+
+function requireSignedPrekey(identity: Buffer, prekey: Buffer, signature: Buffer): void {
+  if (!verifyIdentitySignature(identity, prekey, signature)) {
+    throw new AppError(400, 'signed_prekey.signature does not match the identity key');
+  }
+}
+
+async function remainingPrekeys(client: PoolClient, userId: string) {
+  const { rows: [counts] } = await client.query(`SELECT
+    (SELECT count(*)::int FROM one_time_prekeys WHERE user_id = $1 AND consumed_at IS NULL) AS one_time_prekeys_remaining,
+    (SELECT count(*)::int FROM kyber_prekeys WHERE user_id = $1 AND consumed_at IS NULL) AS kyber_prekeys_remaining`, [userId]);
+  return counts;
 }
 
 async function lockRegistry(client: PoolClient, userId: string): Promise<void> {
@@ -191,6 +206,7 @@ function parseBundle(body: any) {
       new Set(kpks.map((k: any) => k.id)).size !== kpks.length || !kpks.length) {
     throw new AppError(400, 'Recovery requires unique prekeys and a Kyber prekey');
   }
+  requireSignedPrekey(identityPub, spkPub, spkSig);
   return { identityPub, spkId, spkPub, spkSig, otpks, kpks };
 }
 
@@ -376,6 +392,7 @@ router.post(
       sig: decodeBytes(k?.signature, 64, `kyber_prekeys[${i}].signature`),
     }));
 
+    let replacedWithoutProof = false;
     const client = await measureStage('key_upload_pool', () => getClient());
     try {
       await client.query('BEGIN');
@@ -403,11 +420,24 @@ router.post(
           if (!kpks.length) {
             throw new AppError(400, 'Initial upload requires Kyber prekeys', undefined, 'key_bundle_incomplete');
           }
+          requireSignedPrekey(identityPub, spkPub, spkSig);
+          // Clients before 1.8 don't send refresh_token here.
+          const credential = req.body.refresh_token;
+          const ownerSession = await currentSession(client, userId, credential);
+          if (credential && !ownerSession) {
+            throw new AppError(409, 'Refresh the current session and retry.', undefined, 'key_session_changed');
+          }
+          if (!ownerSession) {
+            const { rows: previous } = await client.query(
+              `SELECT identity_key_pub FROM device_keys WHERE user_id = $1
+               ORDER BY revoked_at DESC NULLS LAST LIMIT 1`, [userId]);
+            replacedWithoutProof = previous.length > 0 && !previous[0].identity_key_pub.equals(identityPub);
+          }
           await client.query(
             `INSERT INTO device_keys
-               (user_id, identity_key_pub, signed_prekey_id, signed_prekey_pub, signed_prekey_sig)
-             VALUES ($1, $2, $3, $4, $5)`,
-            [userId, identityPub, spkId, spkPub, spkSig],
+               (user_id, identity_key_pub, signed_prekey_id, signed_prekey_pub, signed_prekey_sig, owner_session_id)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [userId, identityPub, spkId, spkPub, spkSig, ownerSession],
           );
         }
       });
@@ -415,11 +445,18 @@ router.post(
       await measureStage('key_upload_one_time', () => storePrekeys(client, userId, 'one_time_prekeys', otpks));
       await measureStage('key_upload_kyber', () => storePrekeys(client, userId, 'kyber_prekeys', kpks));
 
+      const remaining = await remainingPrekeys(client, userId);
       await measureStage('key_upload_commit', () => client.query('COMMIT'));
+      if (replacedWithoutProof) {
+        void query('SELECT email FROM users WHERE id = $1 AND deleted_at IS NULL', [userId])
+          .then(({ rows }) => rows[0]?.email && sendMessagingChangedEmail(rows[0].email))
+          .catch(() => { console.warn('[Email] Messaging change notice failed'); });
+      }
       res.json({
         message: 'Keys uploaded',
         one_time_prekey_count: otpks.length,
         kyber_prekey_count: kpks.length,
+        ...remaining,
       });
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
@@ -537,11 +574,13 @@ router.post(
       await storePrekeys(client, userId, 'one_time_prekeys', otpks);
       await storePrekeys(client, userId, 'kyber_prekeys', kpks);
 
+      const remaining = await remainingPrekeys(client, userId);
       await client.query('COMMIT');
       res.json({
         message: 'Prekeys added',
         one_time_prekeys_added: otpks.length,
         kyber_prekeys_added: kpks.length,
+        ...remaining,
       });
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
@@ -576,8 +615,9 @@ router.post(
     try {
       await client.query('BEGIN');
       await lockRegistry(client, userId);
-      const row = (await client.query('SELECT owner_session_id FROM device_keys WHERE user_id=$1 AND revoked_at IS NULL', [userId])).rows[0];
+      const row = (await client.query('SELECT owner_session_id, identity_key_pub FROM device_keys WHERE user_id=$1 AND revoked_at IS NULL', [userId])).rows[0];
       await requireRegistryOwner(client, userId, row, req.body.refresh_token);
+      if (row) requireSignedPrekey(row.identity_key_pub, spkPub, spkSig);
       const { rowCount } = await client.query(
         `UPDATE device_keys
          SET signed_prekey_id = $1,

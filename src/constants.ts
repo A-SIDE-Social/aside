@@ -36,6 +36,7 @@ export const LIMITS = {
   storyExpirationHours: 24,
   messagesPerPage: 50,
   postsPerPage: 20,
+  maxKeyBundlesPerPeerPerDay: 5,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -48,6 +49,13 @@ export function getUserPlan(subscriptionStatus: string): PlanTier {
   return subscriptionStatus === 'trial' || subscriptionStatus === 'active'
     ? 'paid'
     : 'free';
+}
+
+// Released apps only treat `active` and `trial` as paid.
+export function effectiveSubscriptionStatus(
+  status: string, periodEnd: Date | string | null | undefined, now = Date.now(),
+): string {
+  return status === 'cancelled' && periodEnd && new Date(periodEnd).getTime() > now ? 'active' : status;
 }
 
 export function getPlanLimits(subscriptionStatus: string) {

@@ -1,9 +1,8 @@
 import { Router, raw } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { query } from '../db/pool';
-import { asyncHandler, getUserSubscriptionStatus } from '../helpers';
+import { asyncHandler } from '../helpers';
 import { verifyPostAccess } from '../lib/postAccess';
-import { getPlanLimits } from '../constants';
 import { AppError } from '../middleware/errorHandler';
 import { writeLimit } from '../middleware/rateLimit';
 import { putVoiceCaption, readVoiceCaption } from '../storage';
@@ -50,15 +49,8 @@ voiceCaptionsRouter.post('/voice-captions', writeLimit,
 voiceCaptionsRouter.get('/:id/voice-caption', asyncHandler(async (req: any, res: any) => {
   const userId = req.user!.userId;
   const post = await verifyPostAccess(req.params.id, userId);
-  const { rows } = await query(`SELECT v.object_key, p.created_at
-    FROM post_voice_captions v JOIN posts p ON p.id = v.post_id
-    WHERE v.post_id = $1`, [post.id]);
+  const { rows } = await query('SELECT object_key FROM post_voice_captions WHERE post_id = $1', [post.id]);
   if (!rows.length) throw new AppError(404, 'Voice caption not found');
-  const { feedHistoryDays } = getPlanLimits(await getUserSubscriptionStatus(userId));
-  if (post.user_id !== userId && feedHistoryDays !== null &&
-      new Date(rows[0].created_at).getTime() < Date.now() - feedHistoryDays * 86400000) {
-    throw new AppError(404, 'Voice caption not found');
-  }
   const bytes = await readVoiceCaption(rows[0].object_key);
   res.set('Cache-Control', 'private, no-store').type('audio/mp4').send(bytes);
 }));

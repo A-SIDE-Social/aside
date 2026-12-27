@@ -32,6 +32,7 @@ jest.mock('../src/firebase', () => ({
 }));
 
 import request from 'supertest';
+import { mediaKey } from './helpers';
 import fs from 'fs';
 import path from 'path';
 import { app } from '../src/app';
@@ -159,7 +160,7 @@ describe('text-only post notifications', () => {
         caption: 'with photo',
         media: [
           {
-            key: 'media/test-photo.jpg',
+            key: mediaKey('media-test-photo.jpg'),
             media_type: 'photo',
             position: 0,
           },

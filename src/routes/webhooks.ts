@@ -79,19 +79,39 @@ router.post(
       }
 
       case 'CANCELLATION': {
-        // User keeps access until period end; just mark as cancelled
+        // CUSTOMER_SUPPORT means refunded.
+        if (event.cancel_reason === 'CUSTOMER_SUPPORT') {
+          await deactivateSubscription(appUserId);
+          break;
+        }
         await query(
           `UPDATE users SET subscription_status = 'cancelled',
-                           subscription_period_end = $2,
+                           subscription_period_end = CASE WHEN $3 THEN GREATEST(subscription_period_end, $2)
+                             ELSE COALESCE($2, subscription_period_end) END,
                            updated_at = NOW()
            WHERE id = $1`,
-          [appUserId, periodEnd],
+          // BILLING_ISSUE arrives alongside this one, in either order, and has
+          // the grace period end.
+          [appUserId, periodEnd, event.cancel_reason === 'BILLING_ERROR'],
         );
         break;
       }
 
-      case 'EXPIRATION':
       case 'BILLING_ISSUE': {
+        // Still retrying payment; EXPIRATION follows if that fails.
+        const graceEnd = event.grace_period_expiration_at_ms
+          ? new Date(event.grace_period_expiration_at_ms) : periodEnd;
+        await query(
+          `UPDATE users SET subscription_status = 'cancelled',
+                           subscription_period_end = GREATEST(subscription_period_end, $2),
+                           updated_at = NOW()
+           WHERE id = $1`,
+          [appUserId, graceEnd],
+        );
+        break;
+      }
+
+      case 'EXPIRATION': {
         await deactivateSubscription(appUserId);
         break;
       }

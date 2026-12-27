@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import crypto from 'crypto';
 import { query } from '../db/pool';
-import { asyncHandler, resolveMediaUrl } from '../helpers';
+import { asyncHandler, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { writeLimit } from '../middleware/rateLimit';
 import { SYSTEM_USER_EMAIL } from '../constants';
@@ -95,7 +95,7 @@ router.post(
 
     // Resolve avatar URLs
     for (const match of matches) {
-      if (match.avatar_url) match.avatar_url = resolveMediaUrl(match.avatar_url, req);
+      if (match.avatar_url) match.avatar_url = resolveAvatarUrl(match.avatar_url, req);
     }
 
     res.json({ matches });
@@ -126,7 +126,7 @@ router.get(
     );
 
     for (const match of matches) {
-      if (match.avatar_url) match.avatar_url = resolveMediaUrl(match.avatar_url, req);
+      if (match.avatar_url) match.avatar_url = resolveAvatarUrl(match.avatar_url, req);
     }
 
     res.json({ matches });

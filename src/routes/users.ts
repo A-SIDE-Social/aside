@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { query, getClient } from '../db/pool';
-import { asyncHandler, isMutualFollow, resolveMediaUrl } from '../helpers';
+import { asyncHandler, isMutualFollow, presentOwnAccount, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { permanentlyDeleteUser } from '../services/userDeletion';
 import { processMediaDeletionQueue } from '../services/mediaDeletion';
@@ -10,6 +10,7 @@ import { getPlanLimits, LIMITS, SYSTEM_USER_EMAIL } from '../constants';
 import { config } from '../config';
 import { getPresignedUploadUrl } from '../storage';
 import { SLUG_REGEX } from '../lib/slugs';
+import { claimMediaKeys, isAvatarKey, recordUpload } from '../lib/mediaOwnership';
 import { normalizeDisplayName } from '../lib/displayName';
 import { writeLimit } from '../middleware/rateLimit';
 
@@ -42,8 +43,7 @@ router.get(
     );
     if (rows.length === 0) throw new AppError(404, 'User not found');
 
-    const user = rows[0];
-    if (user.avatar_url) user.avatar_url = resolveMediaUrl(user.avatar_url, req);
+    const user = presentOwnAccount(rows[0], req);
     const plan = getPlanLimits(user.subscription_status);
     res.json({
       user,
@@ -88,6 +88,7 @@ router.post(
     } else {
       upload_url = await getPresignedUploadUrl(key, content_type);
     }
+    await recordUpload(key, req.user!.userId, 'avatar');
 
     res.json({ upload_url, key });
   }),
@@ -113,6 +114,9 @@ router.patch(
     }
     if (avatar_url !== undefined) {
       fields.push(`avatar_url = $${idx++}`);
+      if (avatar_url && !isAvatarKey(avatar_url)) {
+        throw new AppError(400, 'Upload a profile picture before saving it');
+      }
       values.push(avatar_url || null);
     }
 
@@ -121,15 +125,25 @@ router.patch(
     fields.push(`updated_at = NOW()`);
     values.push(req.user!.userId);
 
-    const { rows } = await query(
-      `UPDATE users SET ${fields.join(', ')} WHERE id = $${idx} AND deleted_at IS NULL RETURNING *`,
-      values,
-    );
+    const client = await getClient();
+    let rows: any[];
+    try {
+      await client.query('BEGIN');
+      if (avatar_url) await claimMediaKeys(client, req.user!.userId, [avatar_url]);
+      ({ rows } = await client.query(
+        `UPDATE users SET ${fields.join(', ')} WHERE id = $${idx} AND deleted_at IS NULL RETURNING *`,
+        values,
+      ));
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
     if (rows.length === 0) throw new AppError(404, 'User not found');
 
-    const user = rows[0];
-    if (user.avatar_url) user.avatar_url = resolveMediaUrl(user.avatar_url, req);
-    res.json({ user });
+    res.json({ user: presentOwnAccount(rows[0], req) });
   }),
 );
 
@@ -163,7 +177,7 @@ router.get(
     );
 
     for (const row of rows) {
-      if (row.avatar_url) row.avatar_url = resolveMediaUrl(row.avatar_url, req);
+      if (row.avatar_url) row.avatar_url = resolveAvatarUrl(row.avatar_url, req);
     }
     res.json({ users: rows });
   }),
@@ -201,9 +215,7 @@ router.get(
     );
     if (rows.length === 0) throw new AppError(404, 'Invite link not found');
 
-    const user = rows[0];
-    if (user.avatar_url) user.avatar_url = resolveMediaUrl(user.avatar_url, req);
-    res.json({ user });
+    res.json({ user: presentOwnAccount(rows[0], req) });
   }),
 );
 
@@ -223,7 +235,7 @@ router.get(
     const profile: any = {
       id: targetUser.id,
       display_name: targetUser.display_name,
-      avatar_url: targetUser.avatar_url ? resolveMediaUrl(targetUser.avatar_url, req) : null,
+      avatar_url: targetUser.avatar_url ? resolveAvatarUrl(targetUser.avatar_url, req) : null,
     };
 
     if (mutual) {
@@ -384,7 +396,8 @@ router.get('/:id/key-identity', asyncHandler(async (req: any, res: any) => {
 // prekey, so we can't hand out an incomplete bundle and expect the
 // peer to do anything useful with it.
 //
-// Rate limit: 60/hour per caller (see keyBundleLimit comment).
+// Rate limit: 60/hour per caller (see keyBundleLimit comment), plus
+// maxKeyBundlesPerPeerPerDay for each target.
 router.get(
   '/:id/keybundle',
   keyBundleLimit,
@@ -402,6 +415,19 @@ router.get(
     const client = await getClient();
     try {
       await client.query('BEGIN');
+
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('key-bundle:' || $1 || ':' || $2, 0))",
+        [requesterId, targetId]);
+      const { rows: [recent] } = await client.query(
+        `SELECT count(*)::int AS count,
+                CEIL(EXTRACT(EPOCH FROM min(fetched_at) + INTERVAL '24 hours' - now()))::int AS retry_after
+           FROM key_bundle_fetches
+          WHERE requester_id = $1 AND target_id = $2 AND fetched_at > now() - INTERVAL '24 hours'`,
+        [requesterId, targetId]);
+      if (recent.count >= LIMITS.maxKeyBundlesPerPeerPerDay) {
+        throw new AppError(429, 'Secure setup with this person was tried too often. Please try again later.',
+          'rate_limited', 'key_bundle_limit', Math.max(1, recent.retry_after));
+      }
 
       // Keep identity and prekeys in the same registry generation while an
       // explicit transfer or revoke waits. Concurrent peer reads can share it.
@@ -468,6 +494,9 @@ router.get(
         );
       }
 
+      await client.query("DELETE FROM key_bundle_fetches WHERE fetched_at < now() - INTERVAL '24 hours'");
+      await client.query('INSERT INTO key_bundle_fetches (requester_id, target_id) VALUES ($1, $2)',
+        [requesterId, targetId]);
       await client.query('COMMIT');
 
       const oneTimePreKey =

@@ -23,7 +23,7 @@ import { Router } from 'express';
 import { query } from '../db/pool';
 import { authenticate } from '../middleware/auth';
 import { writeLimit } from '../middleware/rateLimit';
-import { asyncHandler, resolveMediaUrl } from '../helpers';
+import { asyncHandler, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { verifyPostAccess } from '../lib/postAccess';
 
@@ -177,7 +177,7 @@ router.get(
     const users = rows.map((r: any) => ({
       id: r.id,
       display_name: r.display_name,
-      avatar_url: r.avatar_url ? resolveMediaUrl(r.avatar_url, req) : null,
+      avatar_url: r.avatar_url ? resolveAvatarUrl(r.avatar_url, req) : null,
       reacted_at: r.created_at,
     }));
     res.json({ users });

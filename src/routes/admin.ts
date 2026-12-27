@@ -22,7 +22,7 @@ import { config } from '../config';
 import { authLimit, writeLimit } from '../middleware/rateLimit';
 import { asyncHandler } from '../helpers';
 import { generateAccessToken } from '../middleware/auth';
-import { requestEmailOtp, verifyEmailOtp } from '../services/emailOtp';
+import { requestEmailOtp, usesReviewCode, verifyEmailOtp } from '../services/emailOtp';
 import { normalizeEmail } from '../lib/emailAddress';
 import { AppError } from '../middleware/errorHandler';
 import { permanentlyDeleteUser } from '../services/userDeletion';
@@ -34,6 +34,13 @@ import {
 } from '../middleware/adminOnly';
 
 export const adminRouter = Router();
+
+// img-src is for broadcast previews.
+adminRouter.use((_req, res, next) => {
+  res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; "
+    + "form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+  next();
+});
 
 const CSRF_COOKIE = 'admin_csrf';
 const csrfCookieOptions = {
@@ -163,7 +170,7 @@ adminRouter.post(
       [email],
     );
     const isAdmin =
-      rows.length > 0 && config.adminUserIds.includes(rows[0].id);
+      rows.length > 0 && config.adminUserIds.includes(rows[0].id) && !usesReviewCode(email);
 
     // Whether or not the email belongs to an admin, return the
     // same generic UI — no enumeration. If they ARE an admin, we
@@ -230,7 +237,8 @@ adminRouter.post(
         const { rows } = await client.query(
           'SELECT id FROM users WHERE LOWER(email) = $1 AND deleted_at IS NULL', [email],
         );
-        return rows.length && config.adminUserIds.includes(rows[0].id) ? rows[0].id : null;
+        return rows.length && config.adminUserIds.includes(rows[0].id) && !usesReviewCode(email)
+          ? rows[0].id : null;
       });
     } catch (error) {
       if (!(error instanceof AppError) || !['otp_invalid', 'otp_attempt_limit'].includes(error.code ?? '')) throw error;
@@ -434,9 +442,7 @@ adminRouter.get(
         <h2>Sessions</h2>
         <p class="muted small">Revokes all refresh tokens for this user.
           They'll be forced to sign in again on next app launch.</p>
-        <form method="post" action="/admin/users/${esc(u.id)}/sessions/revoke"
-              onsubmit="return confirm('Revoke all sessions for ${esc(u.display_name)}?');">
-          <input type="hidden" name="csrf" value="${csrf}">
+        <form method="get" action="/admin/users/${esc(u.id)}/confirm/revoke">
           <button type="submit" class="danger">Revoke ${activeSessions} active session(s)</button>
         </form>
 
@@ -455,15 +461,11 @@ adminRouter.get(
 
         <h2>Account state</h2>
         ${u.deleted_at ? `
-          <form method="post" action="/admin/users/${esc(u.id)}/restore"
-                onsubmit="return confirm('Restore ${esc(u.display_name)}?');">
-            <input type="hidden" name="csrf" value="${csrf}">
+          <form method="get" action="/admin/users/${esc(u.id)}/confirm/restore">
             <button type="submit">Restore account</button>
           </form>
         ` : `
-          <form method="post" action="/admin/users/${esc(u.id)}/delete"
-                onsubmit="return confirm('Soft-delete ${esc(u.display_name)}?');">
-            <input type="hidden" name="csrf" value="${csrf}">
+          <form method="get" action="/admin/users/${esc(u.id)}/confirm/delete">
             <button type="submit" class="danger">Soft delete account</button>
           </form>
         `}
@@ -480,6 +482,42 @@ adminRouter.get(
           </label>
           <button type="submit" class="danger">Permanently delete account</button>
         </form>
+      `,
+    }));
+  }),
+);
+
+const CONFIRMATIONS: Record<string, { path: string; title: string; effect: string; danger: boolean }> = {
+  revoke: { path: 'sessions/revoke', title: 'Revoke all sessions', danger: true,
+    effect: 'They will need to sign in again.' },
+  delete: { path: 'delete', title: 'Soft delete account', danger: true,
+    effect: 'They lose access until the account is restored.' },
+  restore: { path: 'restore', title: 'Restore account', danger: false,
+    effect: 'They can sign in and use the app again.' },
+};
+
+adminRouter.get(
+  '/users/:id/confirm/:action',
+  adminOnly,
+  asyncHandler(async (req: Request, res: Response) => {
+    const action = String(req.params.action);
+    const confirmation = Object.hasOwn(CONFIRMATIONS, action) ? CONFIRMATIONS[action] : null;
+    const { rows } = await query('SELECT id, email, display_name FROM users WHERE id = $1', [String(req.params.id)]);
+    if (!confirmation || !rows.length) return res.status(404).send('Not found');
+    const u = rows[0];
+    res.type('html').send(layout({
+      title: confirmation.title,
+      nav: 'users',
+      body: `
+        <h1>${confirmation.title}?</h1>
+        <p><strong>${esc(u.display_name)}</strong><br>
+          <span class="muted">${esc(u.email ?? 'no email')} · <code class="small">${esc(u.id)}</code></span></p>
+        <p>${confirmation.effect}</p>
+        <form method="post" action="/admin/users/${esc(u.id)}/${confirmation.path}">
+          <input type="hidden" name="csrf" value="${ensureCsrf(req, res)}">
+          <button type="submit" ${confirmation.danger ? 'class="danger"' : ''}>${confirmation.title}</button>
+        </form>
+        <p><a href="/admin/users/${esc(u.id)}">Cancel</a></p>
       `,
     }));
   }),
@@ -710,8 +748,6 @@ adminRouter.get(
          LIMIT 10`,
     );
 
-    const csrf = ensureCsrf(req, res);
-
     res.type('html').send(layout({
       title: 'Broadcast',
       nav: 'broadcast',
@@ -757,10 +793,7 @@ adminRouter.get(
                    style="padding:8px 14px;font-size:13px;border:1px solid var(--border);border-radius:6px;color:var(--text);text-decoration:none;background:var(--surface);">
                   Preview
                 </a>
-                <form method="post" action="/admin/broadcast/send" style="margin:0;display:inline;"
-                      onsubmit="return confirm('Send &quot;${esc(t.label)}&quot; to ${recipients.length} user${recipients.length === 1 ? '' : 's'}? This cannot be undone.');">
-                  <input type="hidden" name="csrf" value="${csrf}">
-                  <input type="hidden" name="template_key" value="${esc(t.key)}">
+                <form method="get" action="/admin/broadcast/confirm/${esc(t.key)}" style="margin:0;display:inline;">
                   <button type="submit" class="danger" ${recipients.length === 0 ? 'disabled' : ''}>
                     Send to ${recipients.length}
                   </button>
@@ -823,6 +856,32 @@ adminRouter.get(
       recipientName: previewName,
     });
     res.type('html').send(rendered.html);
+  }),
+);
+
+adminRouter.get(
+  '/broadcast/confirm/:templateKey',
+  adminOnly,
+  asyncHandler(async (req: Request, res: Response) => {
+    const { findTemplate, allOptedInRecipients } = await import('../marketing');
+    const t = findTemplate(String(req.params.templateKey));
+    if (!t) return res.status(404).send('Unknown template');
+    const { length } = await allOptedInRecipients();
+    res.type('html').send(layout({
+      title: 'Send broadcast',
+      nav: 'broadcast',
+      body: `
+        <h1>Send this broadcast?</h1>
+        <p><strong>${esc(t.label)}</strong> will go to ${length} ${length === 1 ? 'person' : 'people'}.
+          This cannot be undone.</p>
+        <form method="post" action="/admin/broadcast/send">
+          <input type="hidden" name="csrf" value="${ensureCsrf(req, res)}">
+          <input type="hidden" name="template_key" value="${esc(t.key)}">
+          <button type="submit" class="danger" ${length === 0 ? 'disabled' : ''}>Send to ${length}</button>
+        </form>
+        <p><a href="/admin/broadcast">Cancel</a></p>
+      `,
+    }));
   }),
 );
 

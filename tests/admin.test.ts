@@ -308,3 +308,34 @@ function unsignCookieValue(cookie: string, secret: string): string | null {
     .replace(/=+$/, '');
   return submittedSig === expectedSig ? value : null;
 }
+
+describe('confirmation pages', () => {
+  test('escapes names, requires confirmation and sets CSP', async () => {
+    const { rows: [admin] } = await query(`INSERT INTO users (username, display_name, email)
+      VALUES ('confirm_admin', 'Admin', 'confirm-admin@test.com') RETURNING id`);
+    const name = `Pat O'Brien'+(document.title='RAN')+'`;
+    const { rows: [person] } = await query(`INSERT INTO users (username, display_name, email)
+      VALUES ('confirm_person', $1, 'confirm-person@test.com') RETURNING id`, [name]);
+    config.adminUserIds = [admin.id];
+    const cookie = signCookie('admin_session', generateAccessToken(admin.id), config.cookieSecret);
+    const page = (path: string) => request(app).get(path).set('Cookie', [cookie]);
+
+    const detail = await page(`/admin/users/${person.id}`).expect(200);
+    const broadcast = await page('/admin/broadcast').expect(200);
+    for (const res of [detail, broadcast]) {
+      expect(res.headers['content-security-policy']).toContain("default-src 'none'");
+      expect(res.headers['content-security-policy']).not.toContain('script-src');
+      expect(res.text).not.toMatch(/\son[a-z]+=|<script/i);
+    }
+    for (const action of ['revoke', 'delete']) {
+      expect(detail.text).toContain(`method="get" action="/admin/users/${person.id}/confirm/${action}"`);
+    }
+    const confirm = await page(`/admin/users/${person.id}/confirm/delete`).expect(200);
+    expect(confirm.text).toContain('Pat O&#39;Brien');
+    expect(confirm.text).toContain(`method="post" action="/admin/users/${person.id}/delete"`);
+    const { rows } = await query('SELECT deleted_at FROM users WHERE id = $1', [person.id]);
+    expect(rows[0].deleted_at).toBeNull();
+    await page(`/admin/users/${person.id}/confirm/constructor`).expect(404);
+    await request(app).get(`/admin/users/${person.id}/confirm/delete`).expect(302);
+  });
+});

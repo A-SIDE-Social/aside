@@ -36,6 +36,11 @@ The API processes this outbox after commit and retries at startup and hourly.
 Temporary object-storage failures therefore cannot partially restore the
 database deletion or silently lose the cleanup work.
 
+Since migration 033, `media_objects` stores the uploader of each file. The
+worker skips files that are still referenced elsewhere. Files uploaded before
+033 have no uploader on record and are held for 30 days (`not_before`) after
+the account is deleted. Post deletion uses the same queue.
+
 Encrypted DM attachment uploads are recorded in `dm_attachment_objects` from
 migration 027 onward. Older encrypted attachment blobs were deliberately opaque
 and were not associated with an uploader in the database, so they cannot be

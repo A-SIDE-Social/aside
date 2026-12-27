@@ -59,6 +59,20 @@ function hostnameFromUrl(value: string): string | null {
   }
 }
 
+const MAX_REVIEW_DAYS = 30;
+function reviewCodeExpiry(): number | null {
+  const code = process.env.DEV_OTP;
+  if (nodeEnv !== 'production' || !code) return null;
+  if (!/^\d{6}$/.test(code) || /^(\d)\1+$/.test(code) || '01234567890'.includes(code) || '9876543210'.includes(code)) {
+    throw new Error('[FATAL] DEV_OTP must be six unpredictable digits in production. Refusing to start.');
+  }
+  const expiry = Date.parse(process.env.DEV_OTP_EXPIRES_AT || '');
+  if (Number.isNaN(expiry) || expiry > Date.now() + MAX_REVIEW_DAYS * 86400000) {
+    throw new Error(`[FATAL] DEV_OTP_EXPIRES_AT must be a date within ${MAX_REVIEW_DAYS} days in production. Refusing to start.`);
+  }
+  return expiry;
+}
+
 const publicAppUrl = stripTrailingSlash(
   process.env.PUBLIC_APP_URL || 'http://localhost:3000',
 );
@@ -88,7 +102,8 @@ export const config = {
   mediaSignedUrlsViaCdn: process.env.MEDIA_SIGNED_URLS_VIA_CDN === '1',
   cdnUrl: process.env.CDN_URL || process.env.CLOUDFRONT_URL || '',  // e.g. https://media.example.com or https://bucket.nyc3.cdn.digitaloceanspaces.com
   nodeEnv,
-  devOtp: process.env.DEV_OTP || '',  // Fixed OTP code. In dev/test it applies to every email; in production it ONLY applies to emails in devOtpAllowedEmails (must be set, otherwise DEV_OTP is ignored in prod).
+  devOtp: process.env.DEV_OTP || '',  // Fixed OTP code. In dev/test it applies to every email; in production it applies only to app sign-in for devOtpAllowedEmails, until devOtpExpiresAt.
+  devOtpExpiresAt: reviewCodeExpiry(),
   devOtpAllowedEmails: (process.env.DEV_OTP_ALLOWED_EMAILS || '')
     .split(',')
     .map((s) => s.trim().toLowerCase())

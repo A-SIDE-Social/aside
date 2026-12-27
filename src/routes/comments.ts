@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { query } from '../db/pool';
 import { authenticate } from '../middleware/auth';
 import { writeLimit } from '../middleware/rateLimit';
-import { asyncHandler, resolveMediaUrl } from '../helpers';
+import { asyncHandler, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { LIMITS } from '../constants';
 import { notifyComment, notifyCommentReply } from '../firebase';
@@ -10,7 +10,7 @@ import { notifyComment, notifyCommentReply } from '../firebase';
 // to src/lib/postAccess.ts so reactions, posts, and comments share
 // one canonical authorization check — drift between callers would
 // silently expose private posts.
-import { verifyPostAccess } from '../lib/postAccess';
+import { verifyCommentAccess, verifyPostAccess } from '../lib/postAccess';
 
 // UUID v4 shape. Loose enough for all gen_random_uuid() outputs.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -65,7 +65,7 @@ router.get(
     );
 
     for (const comment of comments) {
-      if (comment.avatar_url) comment.avatar_url = resolveMediaUrl(comment.avatar_url, req);
+      if (comment.avatar_url) comment.avatar_url = resolveAvatarUrl(comment.avatar_url, req);
     }
     res.json({ comments });
   }),
@@ -182,6 +182,7 @@ router.put(
       throw new AppError(400, `Comment body must be ${LIMITS.maxCommentLength} characters or fewer`);
     }
 
+    await verifyCommentAccess(id, userId);
     const { rows, rowCount } = await query(
       `UPDATE comments SET body = $1, updated_at = NOW()
        WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL
@@ -198,7 +199,7 @@ router.put(
     const comment = rows[0];
     if (users.length > 0) {
       comment.display_name = users[0].display_name;
-      comment.avatar_url = users[0].avatar_url ? resolveMediaUrl(users[0].avatar_url, req) : null;
+      comment.avatar_url = users[0].avatar_url ? resolveAvatarUrl(users[0].avatar_url, req) : null;
     }
 
     res.json({ comment });
@@ -207,8 +208,7 @@ router.put(
 
 // POST /comments/:id/like - Like a comment (idempotent).
 // Mirrors POST /posts/:id/like — same INSERT ... ON CONFLICT DO NOTHING
-// pattern and response shape. Comment ids are unguessable UUIDs and
-// comment-list access gates on post visibility.
+// pattern and response shape.
 router.post(
   '/comments/:id/like',
   authenticate,
@@ -217,11 +217,7 @@ router.post(
     const userId = req.user!.userId;
     const { id } = req.params;
 
-    const { rows: existing } = await query(
-      'SELECT id FROM comments WHERE id = $1 AND deleted_at IS NULL',
-      [id],
-    );
-    if (existing.length === 0) throw new AppError(404, 'Comment not found');
+    await verifyCommentAccess(id, req.user!.userId);
 
     await query(
       `INSERT INTO comment_likes (comment_id, user_id) VALUES ($1, $2)
@@ -245,6 +241,7 @@ router.delete(
     const userId = req.user!.userId;
     const { id } = req.params;
 
+    await verifyCommentAccess(id, userId);
     await query(
       'DELETE FROM comment_likes WHERE comment_id = $1 AND user_id = $2',
       [id, userId],
@@ -262,22 +259,14 @@ router.delete(
 // (build 39). Powers the long-press-on-heart "Liked by" sheet,
 // same UI pattern as GET /posts/:id/likes.
 //
-// Access mirrors the existing POST /comments/:id/like — knowing
-// the comment id is the proxy. We don't gate on the post's mutual
-// follow check at this layer because the comments-list endpoint
-// already enforces that upstream; if the caller has the comment
-// id, they got it from a place they had access to.
+// Gated on access to the parent post.
 router.get(
   '/comments/:id/likes',
   authenticate,
   asyncHandler(async (req: any, res: any) => {
     const { id } = req.params;
 
-    const { rows: existing } = await query(
-      'SELECT id FROM comments WHERE id = $1 AND deleted_at IS NULL',
-      [id],
-    );
-    if (existing.length === 0) throw new AppError(404, 'Comment not found');
+    await verifyCommentAccess(id, req.user!.userId);
 
     const { rows } = await query(
       `SELECT u.id, u.display_name, u.avatar_url
@@ -289,13 +278,13 @@ router.get(
       [id],
     );
     for (const r of rows) {
-      if (r.avatar_url) r.avatar_url = resolveMediaUrl(r.avatar_url, req);
+      if (r.avatar_url) r.avatar_url = resolveAvatarUrl(r.avatar_url, req);
     }
     res.json({ likes: rows });
   }),
 );
 
-// DELETE /comments/:id - Soft-delete own comment
+// DELETE /comments/:id - Soft-delete own comment, even without post access
 router.delete(
   '/comments/:id',
   authenticate,

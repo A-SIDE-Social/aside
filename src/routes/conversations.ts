@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { query } from '../db/pool';
+import { getClient, query } from '../db/pool';
 import { writeLimit } from '../middleware/rateLimit';
-import { asyncHandler, isMutualFollow, resolveMediaUrl, getUserSubscriptionStatus, parseBeforeCursor } from '../helpers';
+import { asyncHandler, isMutualFollow, resolveAvatarUrl, getUserSubscriptionStatus, parseBeforeCursor } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import { getPlanLimits } from '../constants';
 import { getIO } from '../socket';
@@ -41,6 +41,26 @@ async function getConversation(conversationId: string): Promise<any | null> {
   return rows[0] ?? null;
 }
 
+// Returns null if a direct conversation already exists.
+async function createConversation(insert: string, values: unknown[], members: string[]): Promise<any | null> {
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(insert, values);
+    if (rows.length) {
+      await client.query(`INSERT INTO conversation_members (conversation_id, user_id)
+        SELECT $1, unnest($2::uuid[])`, [rows[0].id, members]);
+    }
+    await client.query('COMMIT');
+    return rows[0] ?? null;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function loadMembers(conversationId: string, req: any): Promise<any[]> {
   const { rows } = await query(
     `SELECT u.id, u.username, u.display_name, u.avatar_url
@@ -51,7 +71,7 @@ async function loadMembers(conversationId: string, req: any): Promise<any[]> {
     [conversationId],
   );
   for (const row of rows) {
-    if (row.avatar_url) row.avatar_url = resolveMediaUrl(row.avatar_url, req);
+    if (row.avatar_url) row.avatar_url = resolveAvatarUrl(row.avatar_url, req);
   }
   return rows;
 }
@@ -116,7 +136,7 @@ router.get(
             c.other_username = other.username;
             c.other_display_name = other.display_name;
             c.other_avatar_url = other.avatar_url
-              ? resolveMediaUrl(other.avatar_url, req)
+              ? resolveAvatarUrl(other.avatar_url, req)
               : null;
           }
           c.members = null;
@@ -178,7 +198,7 @@ router.get(
         c.other_username = other.username;
         c.other_display_name = other.display_name;
         c.other_avatar_url = other.avatar_url
-          ? resolveMediaUrl(other.avatar_url, req)
+          ? resolveAvatarUrl(other.avatar_url, req)
           : null;
       }
       c.members = null;
@@ -208,11 +228,8 @@ router.post(
   writeLimit,
   asyncHandler(async (req: any, res: any) => {
     const userId = req.user!.userId;
-    const { user_id, member_ids, name, is_e2ee } = req.body;
-    // Locked at creation. Once the conversation is marked E2EE,
-    // subsequent message POSTs must carry ciphertext (and plaintext
-    // body/media_url are rejected). Defaults false — legacy behavior.
-    const isE2ee = is_e2ee === true;
+    // is_e2ee in the body is ignored; everything is encrypted now.
+    const { user_id, member_ids, name } = req.body;
 
     // ── Group path ──
     if (Array.isArray(member_ids)) {
@@ -258,21 +275,10 @@ router.post(
         throw new AppError(400, 'One or more members not found');
       }
 
-      // Create conversation.
-      const { rows: inserted } = await query(
+      const conversation = await createConversation(
         `INSERT INTO conversations (conversation_type, name, created_by, is_e2ee)
-         VALUES ('group', $1, $2, $3) RETURNING *`,
-        [trimmedName, userId, isE2ee],
-      );
-      const conversation = inserted[0];
-
-      // Add creator + members. `VALUES ($1, unnest($2::uuid[]))` would
-      // work but a simple loop is clearer for the creator-first pattern.
-      const allMembers = [userId, ...distinctMembers];
-      const values = allMembers.map((_m, i) => `($1, $${i + 2})`).join(', ');
-      await query(
-        `INSERT INTO conversation_members (conversation_id, user_id) VALUES ${values}`,
-        [conversation.id, ...allMembers],
+         VALUES ('group', $1, $2, true) RETURNING *`,
+        [trimmedName, userId], [userId, ...distinctMembers],
       );
 
       conversation.members = await loadMembers(conversation.id, req);
@@ -303,18 +309,21 @@ router.post(
     if (existing.length > 0) {
       conversation = existing[0];
     } else {
-      const { rows: inserted } = await query(
+      conversation = await createConversation(
         `INSERT INTO conversations (conversation_type, user_a_id, user_b_id, is_e2ee)
-         VALUES ('direct', $1, $2, $3) RETURNING *`,
-        [user_a_id, user_b_id, isE2ee],
+         VALUES ('direct', $1, $2, true) ON CONFLICT DO NOTHING RETURNING *`,
+        [user_a_id, user_b_id], [userId, user_id],
       );
-      conversation = inserted[0];
-      await query(
-        `INSERT INTO conversation_members (conversation_id, user_id)
-         VALUES ($1, $2), ($1, $3)`,
-        [conversation.id, userId, user_id],
-      );
-      status = 201;
+      if (conversation) {
+        status = 201;
+      } else {
+        // lost the race
+        ({ rows: [conversation] } = await query(
+          `SELECT * FROM conversations
+           WHERE conversation_type = 'direct' AND user_a_id = $1 AND user_b_id = $2`,
+          [user_a_id, user_b_id],
+        ));
+      }
     }
 
     // Attach other-user info to match existing shape.
@@ -326,7 +335,7 @@ router.post(
     conversation.other_user_id = other.id;
     conversation.other_username = other.username;
     conversation.other_display_name = other.display_name;
-    conversation.other_avatar_url = other.avatar_url ? resolveMediaUrl(other.avatar_url, req) : null;
+    conversation.other_avatar_url = other.avatar_url ? resolveAvatarUrl(other.avatar_url, req) : null;
     conversation.unread_count = 0;
     conversation.members = null;
 
@@ -624,7 +633,7 @@ router.get(
     }
 
     for (const msg of messages) {
-      if (msg.sender_avatar_url) msg.sender_avatar_url = resolveMediaUrl(msg.sender_avatar_url, req);
+      if (msg.sender_avatar_url) msg.sender_avatar_url = resolveAvatarUrl(msg.sender_avatar_url, req);
       // bytea → base64 so JSON.stringify doesn't choke. Null stays null.
       if (msg.ciphertext) {
         msg.ciphertext = Buffer.from(msg.ciphertext).toString('base64');
@@ -657,119 +666,99 @@ router.post(
     const conv = await getConversation(id);
     if (!conv) throw new AppError(404, 'Conversation not found');
 
-    // E2EE vs legacy path — locked by conversation.is_e2ee at create
-    // time. Rejecting on the wrong path keeps the `messages_has_payload`
-    // check constraint clean (no half-encrypted rows) and surfaces
-    // client bugs early.
-    const isE2ee = conv.is_e2ee === true;
-    let ciphertextBuf: Buffer | null = null;
-    let envelopeType: string | null = null;
-    let protocolVersion: number | null = null;
     let targetedRecipientId: string | null = null;
+    if (body || media_url) {
+      throw new AppError(
+        400,
+        'This chat is now end-to-end encrypted. Reopen it to keep sending.',
+        undefined,
+        'encryption_required',
+      );
+    }
+    if (typeof ciphertext !== 'string' || ciphertext.length === 0) {
+      throw new AppError(400, 'ciphertext (base64) is required for E2EE messages');
+    }
+    if (
+      envelope_type !== 'signal_1to1' &&
+      envelope_type !== 'signal_group' &&
+      envelope_type !== 'signal_skdm'
+    ) {
+      throw new AppError(
+        400,
+        'envelope_type must be signal_1to1, signal_group, or signal_skdm',
+      );
+    }
+    const ciphertextBuf = Buffer.from(ciphertext, 'base64');
+    if (ciphertextBuf.length === 0) {
+      throw new AppError(400, 'ciphertext did not decode to any bytes');
+    }
+    const envelopeType: string = envelope_type;
+    // Default to 1 if client didn't send one — simplifies clients
+    // that don't yet track protocol versioning.
+    const protocolVersion =
+      typeof protocol_version === 'number' &&
+      Number.isInteger(protocol_version) &&
+      protocol_version >= 1
+        ? protocol_version
+        : 1;
 
-    if (isE2ee) {
-      if (body || media_url) {
+    // Phase 1f: per-recipient SKDM routing. SKDMs are 1:1-encrypted
+    // to a specific member and addressed via recipient_id — only
+    // that user sees the row on fetch + only that user receives
+    // the socket event. Broadcast SKDMs (no recipient_id) would
+    // defeat the per-recipient ciphertext model and are rejected.
+    // Non-SKDM rows must NOT set recipient_id (keeps the DB check
+    // constraint happy and the fanout logic simple).
+    if (envelopeType === 'signal_skdm') {
+      if (typeof recipient_id !== 'string' || !UUID_RE.test(recipient_id)) {
         throw new AppError(
           400,
-          'E2EE conversation: body/media_url not allowed; send ciphertext instead',
+          'signal_skdm requires recipient_id (UUID of target member)',
         );
       }
-      if (typeof ciphertext !== 'string' || ciphertext.length === 0) {
-        throw new AppError(400, 'ciphertext (base64) is required for E2EE messages');
+      if (recipient_id === userId) {
+        throw new AppError(
+          400,
+          'recipient_id cannot be the sender (SKDMs are distributed to OTHER members)',
+        );
       }
+      // Ensure the targeted user is actually a member of this
+      // conversation — stop a malicious client from stuffing
+      // control rows for arbitrary users.
+      const { rows: memberCheck } = await query(
+        'SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2',
+        [id, recipient_id],
+      );
+      if (memberCheck.length === 0) {
+        throw new AppError(
+          400,
+          'recipient_id is not a member of this conversation',
+        );
+      }
+      targetedRecipientId = recipient_id;
+    } else if (recipient_id) {
+      throw new AppError(
+        400,
+        'recipient_id is only valid for signal_skdm messages',
+      );
+    }
+
+    if (conv.conversation_type === 'group' && envelopeType === 'signal_group') {
       if (
-        envelope_type !== 'signal_1to1' &&
-        envelope_type !== 'signal_group' &&
-        envelope_type !== 'signal_skdm'
+        typeof conversation_epoch !== 'number' ||
+        !Number.isInteger(conversation_epoch)
       ) {
         throw new AppError(
           400,
-          'envelope_type must be signal_1to1, signal_group, or signal_skdm',
+          'conversation_epoch is required for signal_group messages',
         );
       }
-      ciphertextBuf = Buffer.from(ciphertext, 'base64');
-      if (ciphertextBuf.length === 0) {
-        throw new AppError(400, 'ciphertext did not decode to any bytes');
-      }
-      envelopeType = envelope_type;
-      // Default to 1 if client didn't send one — simplifies clients
-      // that don't yet track protocol versioning.
-      protocolVersion =
-        typeof protocol_version === 'number' &&
-        Number.isInteger(protocol_version) &&
-        protocol_version >= 1
-          ? protocol_version
-          : 1;
-
-      // Phase 1f: per-recipient SKDM routing. SKDMs are 1:1-encrypted
-      // to a specific member and addressed via recipient_id — only
-      // that user sees the row on fetch + only that user receives
-      // the socket event. Broadcast SKDMs (no recipient_id) would
-      // defeat the per-recipient ciphertext model and are rejected.
-      // Non-SKDM rows must NOT set recipient_id (keeps the DB check
-      // constraint happy and the fanout logic simple).
-      if (envelopeType === 'signal_skdm') {
-        if (typeof recipient_id !== 'string' || !UUID_RE.test(recipient_id)) {
-          throw new AppError(
-            400,
-            'signal_skdm requires recipient_id (UUID of target member)',
-          );
-        }
-        if (recipient_id === userId) {
-          throw new AppError(
-            400,
-            'recipient_id cannot be the sender (SKDMs are distributed to OTHER members)',
-          );
-        }
-        // Ensure the targeted user is actually a member of this
-        // conversation — stop a malicious client from stuffing
-        // control rows for arbitrary users.
-        const { rows: memberCheck } = await query(
-          'SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2',
-          [id, recipient_id],
-        );
-        if (memberCheck.length === 0) {
-          throw new AppError(
-            400,
-            'recipient_id is not a member of this conversation',
-          );
-        }
-        targetedRecipientId = recipient_id;
-      } else if (recipient_id) {
+      if (conversation_epoch !== Number(conv.epoch ?? 0)) {
         throw new AppError(
-          400,
-          'recipient_id is only valid for signal_skdm messages',
+          409,
+          'stale conversation epoch; refetch conversation before sending',
         );
       }
-
-      if (conv.conversation_type === 'group' && envelopeType === 'signal_group') {
-        if (
-          typeof conversation_epoch !== 'number' ||
-          !Number.isInteger(conversation_epoch)
-        ) {
-          throw new AppError(
-            400,
-            'conversation_epoch is required for signal_group messages',
-          );
-        }
-        if (conversation_epoch !== Number(conv.epoch ?? 0)) {
-          throw new AppError(
-            409,
-            'stale conversation epoch; refetch conversation before sending',
-          );
-        }
-      }
-    } else {
-      if (ciphertext) {
-        throw new AppError(
-          400,
-          'Legacy conversation: ciphertext not allowed; use body/media_url',
-        );
-      }
-      if (!body && !media_url) {
-        throw new AppError(400, 'body or media_url is required');
-      }
-      envelopeType = 'legacy_plaintext';
     }
 
     const { rows: messages } = await measureStage('message_persist', () => query(
@@ -780,8 +769,8 @@ router.post(
       [
         id,
         userId,
-        body || null,
-        media_url || null,
+        null,
+        null,
         ciphertextBuf,
         envelopeType,
         protocolVersion,
@@ -803,7 +792,7 @@ router.post(
     if (senderRows.length > 0) {
       message.sender_display_name = senderRows[0].display_name;
       message.sender_avatar_url = senderRows[0].avatar_url
-        ? resolveMediaUrl(senderRows[0].avatar_url, req)
+        ? resolveAvatarUrl(senderRows[0].avatar_url, req)
         : null;
     }
 
@@ -858,8 +847,8 @@ router.post(
         // E2EE conversations, notifyNewDM swaps in a generic body —
         // server never sees plaintext anyway, and broadcasting it in
         // the push payload would defeat E2EE.
-        notifyNewDM(recipientId, senderName, body || null, id, groupName, {
-          isE2ee,
+        notifyNewDM(recipientId, senderName, null, id, groupName, {
+          isE2ee: true,
           messageId: message.id,
         }).catch(() => {});
       }

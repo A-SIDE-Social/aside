@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -70,4 +71,34 @@ export function setupTestServer() {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await pool.end();
   });
+}
+
+export const mediaKey = (name: string) => `${crypto.randomUUID()}-${name}`;
+
+const P = (1n << 255n) - 19n;
+const mod = (value: bigint) => ((value % P) + P) % P;
+function inverse(value: bigint): bigint {
+  let [result, base, e] = [1n, mod(value), P - 2n];
+  for (; e > 0n; e >>= 1n) { if (e & 1n) result = mod(result * base); base = mod(base * base); }
+  return result;
+}
+
+// XEdDSA identity, for signed prekeys the API will accept
+export function testIdentity() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const edwards = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
+  const bytes = Buffer.from(edwards);
+  bytes[31] &= 0x7f;
+  const y = BigInt(`0x${bytes.reverse().toString('hex')}`);
+  const u = mod((1n + y) * inverse(1n - y));
+  const identity = Buffer.concat([Buffer.from([5]), Buffer.from(u.toString(16).padStart(64, '0'), 'hex').reverse()]);
+  return {
+    identity_key_pub: identity.toString('base64'),
+    signedPrekey(id: number) {
+      const pub = crypto.randomBytes(33);
+      const signature = crypto.sign(null, pub, privateKey);
+      signature[63] |= edwards[31] & 0x80;
+      return { id, public: pub.toString('base64'), signature: signature.toString('base64') };
+    },
+  };
 }

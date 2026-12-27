@@ -3,14 +3,16 @@ import { v4 as uuidv4 } from 'uuid';
 import { getClient, query } from '../db/pool';
 import { config } from '../config';
 import { writeLimit } from '../middleware/rateLimit';
-import { asyncHandler, isMutualFollow, resolvePostMedia, resolveMediaUrl, getUserSubscriptionStatus, parseBeforeCursor } from '../helpers';
+import { asyncHandler, isMutualFollow, resolvePostMedia, resolveAvatarUrl, getUserSubscriptionStatus, parseBeforeCursor } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
-import { getPresignedUploadUrl, deleteStorageObjects } from '../storage';
+import { getPresignedUploadUrl, storageKeyFromUrl } from '../storage';
 import { getPlanLimits, LIMITS } from '../constants';
 import { notifyNewPost } from '../firebase';
 import { verifyPostAccess } from '../lib/postAccess';
 import { postAudiencePredicate, resolvePostAudience } from '../lib/postAudience';
 import { assertPostMediaWithinLimit } from '../lib/postMediaLimit';
+import { assertMediaKey, claimMediaKeys, recordUpload } from '../lib/mediaOwnership';
+import { processMediaDeletionQueue } from '../services/mediaDeletion';
 
 const router = Router();
 
@@ -30,6 +32,7 @@ router.post(
       const key = `${uuidv4()}`;
       const ext = content_type.split('/')[1] || 'bin';
       const filename = `${key}.${ext}`;
+      await recordUpload(filename, req.user!.userId, 'post');
 
       if (isDev) {
         // In dev, uploads go to local filesystem served by the API
@@ -88,6 +91,14 @@ router.post(
       throw new AppError(400, `Caption must be ${LIMITS.maxCaptionLength} characters or fewer`);
     }
 
+    if (media != null && !Array.isArray(media)) throw new AppError(400, 'media must be a list');
+    const mediaKeys: string[] = [];
+    for (const item of media || []) {
+      for (const key of [item?.key, ...(item?.thumbnail_key ? [item.thumbnail_key] : [])]) {
+        assertMediaKey(key);
+        mediaKeys.push(key);
+      }
+    }
     await assertPostMediaWithinLimit(media);
 
     // Audience validation and every relational insert happen in one
@@ -98,6 +109,7 @@ router.post(
     let postMedia: any[] = [];
     try {
       await client.query('BEGIN');
+      await claimMediaKeys(client, userId, mediaKeys);
       const audience = await resolvePostAudience(client, userId, group_ids);
       const expiresAt = hide_after_24h ? "NOW() + INTERVAL '24 hours'" : 'NULL';
       const { rows: posts } = await client.query(
@@ -266,7 +278,7 @@ router.get(
       [postId],
     );
     for (const r of rows) {
-      if (r.avatar_url) r.avatar_url = resolveMediaUrl(r.avatar_url, req);
+      if (r.avatar_url) r.avatar_url = resolveAvatarUrl(r.avatar_url, req);
     }
     res.json({ likes: rows });
   }),
@@ -292,7 +304,7 @@ router.get(
     if (posts.length === 0) throw new AppError(404, 'Post not found');
 
     const post = posts[0];
-    if (post.avatar_url) post.avatar_url = resolveMediaUrl(post.avatar_url, req);
+    if (post.avatar_url) post.avatar_url = resolveAvatarUrl(post.avatar_url, req);
 
     // Fetch media
     const { rows: media } = await query(
@@ -389,7 +401,7 @@ router.patch(
     if (users.length > 0) {
       post.username = users[0].username;
       post.display_name = users[0].display_name;
-      post.avatar_url = users[0].avatar_url ? resolveMediaUrl(users[0].avatar_url, req) : null;
+      post.avatar_url = users[0].avatar_url ? resolveAvatarUrl(users[0].avatar_url, req) : null;
     }
 
     res.json({ post });
@@ -410,39 +422,52 @@ router.delete(
     );
     if (posts.length === 0) throw new AppError(404, 'Post not found');
 
-    // Get media keys before deleting
-    const { rows: media } = await query(
-      'SELECT media_url FROM post_media WHERE post_id = $1',
-      [id],
-    );
-    const keys = media.map((m: any) => m.media_url).filter((k: string) => k && !k.startsWith('http'));
+    // Comments and notifications don't cascade. Clear notifications too so a
+    // stale push doesn't open a 404.
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const { rows: media } = await client.query(
+        'SELECT media_url, thumbnail_url FROM post_media WHERE post_id = $1',
+        [id],
+      );
+      const keys = media.flatMap((m: any) => [m.media_url, m.thumbnail_url])
+        .map((value: string | null) => value && /^https?:\/\//i.test(value) ? storageKeyFromUrl(value) : value)
+        .filter((key: string | null) => !!key);
+      const { rows: commentRows } = await client.query(
+        'SELECT id FROM comments WHERE post_id = $1',
+        [id],
+      );
+      const commentIds = commentRows.map((r: any) => r.id);
+      await client.query('DELETE FROM comments WHERE post_id = $1', [id]);
+      await client.query(
+        `DELETE FROM notifications
+          WHERE (reference_type = 'post' AND reference_id = $1)
+             OR (reference_type = 'comment' AND reference_id = ANY($2::uuid[]))`,
+        [id, commentIds],
+      );
+      await client.query('DELETE FROM posts WHERE id = $1', [id]);
+      await client.query(
+        `INSERT INTO media_deletion_queue (object_key)
+         SELECT DISTINCT k FROM unnest($1::text[]) AS k
+          WHERE NOT EXISTS (SELECT 1 FROM media_objects o
+            WHERE o.object_key = k AND o.owner_user_id <> $2)
+         ON CONFLICT (object_key) DO NOTHING`,
+        [keys, userId],
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
 
-    // Delete DB records (post_media and post_groups cascade, comments
-    // and notifications don't). Cleaning notifications here prevents
-    // users from tapping a stale push and landing on a 404 — both for
-    // the deleted post itself and for any comments on that post (since
-    // those comments are about to disappear too).
-    const { rows: commentRows } = await query(
-      'SELECT id FROM comments WHERE post_id = $1',
-      [id],
-    );
-    const commentIds = commentRows.map((r: any) => r.id);
-    await query('DELETE FROM comments WHERE post_id = $1', [id]);
-    await query(
-      `DELETE FROM notifications
-        WHERE (reference_type = 'post' AND reference_id = $1)
-           OR (reference_type = 'comment' AND reference_id = ANY($2::uuid[]))`,
-      [id, commentIds],
-    );
-    await query('DELETE FROM posts WHERE id = $1', [id]);
-
-    // Delete files from storage
-    if (keys.length > 0) {
-      try {
-        await deleteStorageObjects(keys);
-      } catch (err) {
-        console.warn('Failed to delete storage objects:', err);
-      }
+    // Anything that fails here is retried hourly.
+    try {
+      await processMediaDeletionQueue();
+    } catch (err) {
+      console.warn('Post media cleanup queued for retry:', err);
     }
 
     res.json({ message: 'Post deleted' });
@@ -525,7 +550,7 @@ router.get(
     }
 
     for (const post of posts) {
-      if (post.avatar_url) post.avatar_url = resolveMediaUrl(post.avatar_url, req);
+      if (post.avatar_url) post.avatar_url = resolveAvatarUrl(post.avatar_url, req);
     }
     resolvePostMedia(posts, req);
     res.json({ posts });
