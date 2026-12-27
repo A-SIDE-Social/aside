@@ -171,6 +171,9 @@ router.get(
     const { rows } = await query(
       `SELECT c.*,
               cm.last_read_at,
+              (SELECT m.created_at FROM messages m
+               WHERE m.conversation_id = c.id AND m.ciphertext IS NULL
+               ORDER BY m.created_at DESC LIMIT 1) AS last_unencrypted_at,
               (SELECT COUNT(*) FROM messages m
                WHERE m.conversation_id = c.id
                  AND m.created_at > COALESCE(cm.last_read_at, '1970-01-01')

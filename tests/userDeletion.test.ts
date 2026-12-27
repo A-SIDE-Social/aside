@@ -2,6 +2,7 @@ import request from 'supertest';
 import {
   app,
   createTestUser,
+  deleteAccount,
   query,
   setupTestServer,
 } from './helpers';
@@ -27,7 +28,7 @@ describe('User deletion policy', () => {
         ORDER BY tc.table_name, kcu.column_name`,
     );
 
-    expect(rows).toHaveLength(36);
+    expect(rows).toHaveLength(37);
     expect(rows).toContainEqual({
       table_name: 'post_voice_captions',
       column_name: 'uploaded_by_user_id',
@@ -182,9 +183,7 @@ describe('User deletion policy', () => {
       peer.id,
     ]);
 
-    const res = await request(app)
-      .delete('/v1/users/me')
-      .set('Authorization', `Bearer ${token}`);
+    const res = await deleteAccount(user.id, token);
     expect(res.status).toBe(200);
 
     expect((await query('SELECT 1 FROM users WHERE id = $1', [user.id])).rows).toHaveLength(0);
@@ -321,9 +320,7 @@ describe('User deletion policy', () => {
     `);
 
     try {
-      const res = await request(app)
-        .delete('/v1/users/me')
-        .set('Authorization', `Bearer ${token}`);
+      const res = await deleteAccount(user.id, token);
       expect(res.status).toBe(500);
     } finally {
       await query('DROP TRIGGER zzz_test_fail_user_delete ON users');

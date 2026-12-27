@@ -443,12 +443,87 @@ export const openApiSpec = {
       delete: {
         tags: ['Users'],
         summary: 'Permanently delete the current user account',
+        description: 'Needs the code emailed by POST /users/me/deletion-code and the current refresh token.',
         security: [{ BearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: { type: 'object' as const, required: ['code', 'refresh_token'], properties: { code: { type: 'string' }, refresh_token: { type: 'string' } } } } },
+        },
         responses: {
           '200': {
             description: 'Account deleted',
             content: { 'application/json': { schema: { type: 'object' as const, properties: { message: { type: 'string' } } } } },
           },
+        },
+      },
+    },
+    '/users/me/deletion-code': {
+      post: {
+        tags: ['Users'],
+        summary: 'Email a code that confirms deleting the account',
+        description: 'Needed by DELETE /users/me.',
+        security: [{ BearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' as const, required: ['refresh_token'], properties: { refresh_token: { type: 'string' } } } } } },
+        responses: {
+          '200': { description: 'OK' },
+          '403': { description: 'Admins cannot delete their own account' },
+          '409': { description: 'The login session changed' },
+          '429': { description: 'Wait before asking again' },
+        },
+      },
+    },
+    '/users/me/email/start': {
+      post: {
+        tags: ['Users'],
+        summary: 'Start changing the sign-in email',
+        description: 'Emails a code to the current address.',
+        security: [{ BearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' as const, required: ['refresh_token'], properties: { refresh_token: { type: 'string' } } } } } },
+        responses: {
+          '200': { description: 'OK' },
+          '409': { description: 'The login session changed' },
+          '429': { description: 'Wait before asking again' },
+        },
+      },
+    },
+    '/users/me/email/verify': {
+      post: {
+        tags: ['Users'],
+        summary: 'Confirm the current address',
+        description: 'Returns a ticket that lasts 20 minutes and only works for this login session.',
+        security: [{ BearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' as const, required: ['code', 'refresh_token'], properties: { code: { type: 'string' }, refresh_token: { type: 'string' } } } } } },
+        responses: {
+          '200': { description: 'Ticket', content: { 'application/json': { schema: { type: 'object' as const, properties: { ticket: { type: 'string' } } } } } },
+          '400': { description: 'Wrong or expired code' },
+        },
+      },
+    },
+    '/users/me/email/new': {
+      post: {
+        tags: ['Users'],
+        summary: 'Email a code to the new address',
+        description: 'Answers the same way when the address already has an account. Its owner gets an email instead of a code.',
+        security: [{ BearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' as const, required: ['ticket', 'email', 'refresh_token'], properties: { ticket: { type: 'string' }, email: { type: 'string', format: 'email' }, refresh_token: { type: 'string' } } } } } },
+        responses: {
+          '200': { description: 'OK' },
+          '400': { description: 'Not a valid new address' },
+          '409': { description: 'Start again' },
+        },
+      },
+    },
+    '/users/me/email/confirm': {
+      post: {
+        tags: ['Users'],
+        summary: 'Switch to the new address',
+        description: 'Sessions stay signed in. The old address gets a notice.',
+        security: [{ BearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' as const, required: ['ticket', 'email', 'code', 'refresh_token'], properties: { ticket: { type: 'string' }, email: { type: 'string', format: 'email' }, code: { type: 'string' }, refresh_token: { type: 'string' } } } } } },
+        responses: {
+          '200': { description: 'New sign-in email', content: { 'application/json': { schema: { type: 'object' as const, properties: { email: { type: 'string' } } } } } },
+          '400': { description: 'Wrong or expired code' },
+          '409': { description: 'Start again, or the address cannot be used' },
         },
       },
     },
@@ -1786,6 +1861,43 @@ export const openApiSpec = {
           },
           '400': { description: 'Validation error (byte lengths, batch size, key ids)' },
           '409': { description: 'Different active identity/signed key (key_bundle_conflict) or prekey material (key_prekey_conflict)' },
+        },
+      },
+    },
+    '/devices/keys/status': {
+      get: {
+        tags: ['E2EE'],
+        summary: 'Read how many unused prekeys the active registration has',
+        security: [{ BearerAuth: [] }],
+        responses: {
+          '200': { description: 'Active registration', content: { 'application/json': { schema: { type: 'object' as const, properties: { identity_key_pub: { type: 'string', nullable: true, description: 'Null without an active registration' }, identity_verified: { type: 'boolean' }, one_time_prekeys_remaining: { type: 'integer' }, kyber_prekeys_remaining: { type: 'integer' } } } } } },
+        },
+      },
+    },
+    '/devices/keys/challenge': {
+      post: {
+        tags: ['E2EE'],
+        summary: 'Get a challenge that proves this device holds the registered identity',
+        description: 'Lasts two minutes. Each login session has one at a time.',
+        security: [{ BearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' as const, required: ['owner_user_id', 'identity_key_pub', 'refresh_token'], properties: { owner_user_id: { type: 'string', format: 'uuid' }, identity_key_pub: { type: 'string' }, refresh_token: { type: 'string' } } } } } },
+        responses: {
+          '200': { description: 'Challenge', content: { 'application/json': { schema: { type: 'object' as const, properties: { challenge: { type: 'string' }, registration_id: { type: 'string', format: 'uuid' } } } } } },
+          '409': { description: 'Another identity is registered, or the login session changed' },
+        },
+      },
+    },
+    '/devices/keys/claim': {
+      post: {
+        tags: ['E2EE'],
+        summary: 'Move the registration to this login session',
+        description: 'The identity key signs aside-device-claim-v1, the user id, the registration id and the challenge, joined by newlines. Works once.',
+        security: [{ BearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' as const, required: ['owner_user_id', 'challenge', 'signature', 'refresh_token'], properties: { owner_user_id: { type: 'string', format: 'uuid' }, challenge: { type: 'string' }, signature: { type: 'string' }, refresh_token: { type: 'string' } } } } } },
+        responses: {
+          '200': { description: 'OK' },
+          '400': { description: 'Wrong signature' },
+          '409': { description: 'The challenge expired' },
         },
       },
     },

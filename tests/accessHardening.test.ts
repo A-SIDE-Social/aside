@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import request from 'supertest';
-import { app, createMutualFollow, createTestUser, mediaKey, query, setupTestServer, testIdentity } from './helpers';
+import { app, createMutualFollow, createTestUser, deleteAccount, mediaKey, query, setupTestServer, testIdentity } from './helpers';
 import { config } from '../src/config';
 import * as storage from '../src/storage';
 import { processMediaDeletionQueue } from '../src/services/mediaDeletion';
@@ -110,7 +110,7 @@ describe('media ownership', () => {
     await query('UPDATE users SET avatar_url = $2 WHERE id = $1', [other.user.id, keys[2]]);
     await query(`INSERT INTO stories (user_id, media_url, media_type, expires_at)
       VALUES ($1, $2, 'photo', now() + interval '1 day')`, [other.user.id, keys[3]]);
-    await as(other).delete('/v1/users/me').expect(200);
+    expect((await deleteAccount(other.user.id, other.token)).status).toBe(200);
     await query('UPDATE media_deletion_queue SET not_before = now(), last_attempt_at = NULL');
     await processMediaDeletionQueue();
     expect(removed).toEqual([]);
@@ -121,7 +121,7 @@ describe('media ownership', () => {
     const recorded = (await as(person).post('/v1/posts/upload-url', { content_type: 'image/jpeg' }).expect(200)).body.uploads[0].key;
     const older = mediaKey('older.jpg');
     for (const key of [recorded, older]) await as(person).post('/v1/posts', photo(key)).expect(201);
-    await as(person).delete('/v1/users/me').expect(200);
+    expect((await deleteAccount(person.user.id, person.token)).status).toBe(200);
     expect(removed).toEqual([recorded]);
     const { rows } = await query(`SELECT object_key, not_before > now() + interval '29 days' AS held FROM media_deletion_queue`);
     expect(rows).toEqual([{ object_key: older, held: true }]);

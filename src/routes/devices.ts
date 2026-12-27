@@ -8,9 +8,11 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import { requestEmailOtp, verifyEmailOtp } from '../services/emailOtp';
-import { authLimit } from '../middleware/rateLimit';
+import { authLimit, writeLimit } from '../middleware/rateLimit';
 import { verifyIdentitySignature } from '../lib/identitySignature';
 import { sendMessagingChangedEmail } from '../email';
+import { currentSession, digest, Queryable, sessionChanged } from '../lib/session';
+import { bumpGroupEpochs } from '../lib/groupEpoch';
 
 const router = Router();
 
@@ -24,7 +26,7 @@ function requireSignedPrekey(identity: Buffer, prekey: Buffer, signature: Buffer
   }
 }
 
-async function remainingPrekeys(client: PoolClient, userId: string) {
+async function remainingPrekeys(client: Queryable, userId: string) {
   const { rows: [counts] } = await client.query(`SELECT
     (SELECT count(*)::int FROM one_time_prekeys WHERE user_id = $1 AND consumed_at IS NULL) AS one_time_prekeys_remaining,
     (SELECT count(*)::int FROM kyber_prekeys WHERE user_id = $1 AND consumed_at IS NULL) AS kyber_prekeys_remaining`, [userId]);
@@ -211,23 +213,13 @@ function parseBundle(body: any) {
 }
 
 const recoveryKey = () => crypto.createHmac('sha256', config.jwtSecret).update('messaging-device-recovery-v1').digest();
-const digest = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
 const recoveryRequired = () => new AppError(409, 'Messaging setup changed. Request a new confirmation code.',
   'key_identity_conflict', 'key_recovery_required');
-
-// Refresh credentials are only compared with current hashes; this operation
-// does not rotate, extend, revive or consume a login session.
-async function currentSession(client: Pick<PoolClient, 'query'>, userId: string, credential: unknown): Promise<string | null> {
-  if (typeof credential !== 'string' || !credential || credential.length > 4096) return null;
-  const { rows } = await client.query(`SELECT id FROM refresh_tokens WHERE user_id=$1 AND token_hash=$2
-    AND revoked_at IS NULL AND expires_at > clock_timestamp() FOR SHARE`, [userId, digest(credential)]);
-  return rows[0]?.id ?? null;
-}
 
 async function requireRegistryOwner(client: PoolClient, userId: string, row: any, credential: unknown) {
   if (!row?.owner_session_id) return;
   const sessionId = await currentSession(client, userId, credential);
-  if (!sessionId && credential) throw new AppError(409, 'Refresh the current session and retry.', undefined, 'key_session_changed');
+  if (!sessionId && credential) throw sessionChanged();
   if (row.owner_session_id !== sessionId) {
     throw new AppError(409, 'Messaging belongs to another login session. Confirm a device change to continue.',
       'key_identity_conflict', 'key_bundle_conflict');
@@ -247,7 +239,7 @@ router.post('/keys/recovery/request', authLimit, asyncHandler(async (req: any, r
   try {
     await client.query('BEGIN');
     sessionId = await currentSession(client, userId, req.body.refresh_token);
-    if (!sessionId) throw new AppError(409, 'Refresh the current session and retry.', undefined, 'key_session_changed');
+    if (!sessionId) throw sessionChanged();
     const account = (await client.query('SELECT email FROM users WHERE id=$1 AND deleted_at IS NULL', [userId])).rows[0];
     if (!account?.email) throw new AppError(409, 'An email account is required for messaging recovery');
     email = account.email;
@@ -284,7 +276,7 @@ router.post('/keys/recovery/confirm', authLimit, asyncHandler(async (req: any, r
     const currentAccount = (await client.query('SELECT email, deleted_at FROM users WHERE id=$1', [userId])).rows[0];
     if (!currentAccount?.email || currentAccount.deleted_at || digest(currentAccount.email) !== ticket.emailHash) throw recoveryRequired();
     const sessionId = await currentSession(client, userId, req.body.refresh_token);
-    if (sessionId !== ticket.sessionId) throw new AppError(409, 'Refresh the current session and retry.', undefined, 'key_session_changed');
+    if (sessionId !== ticket.sessionId) throw sessionChanged();
     const row = (await client.query('SELECT id FROM device_keys WHERE user_id=$1 AND revoked_at IS NULL', [userId])).rows[0];
     if (row?.id === ticket.nextId) return true;
     if ((row?.id ?? null) !== ticket.previousId) throw recoveryRequired();
@@ -311,8 +303,7 @@ router.post('/keys/recovery/confirm', authLimit, asyncHandler(async (req: any, r
     await storePrekeys(client, userId, 'kyber_prekeys', bundle.kpks);
     // Other group senders must redistribute fresh sender keys to this device.
     // Do this once per committed transfer, never on an idempotent retry.
-    await client.query(`UPDATE conversations SET epoch=epoch+1 WHERE conversation_type='group' AND is_e2ee=true
-      AND id IN (SELECT conversation_id FROM conversation_members WHERE user_id=$1)`, [userId]);
+    await bumpGroupEpochs(client, userId);
   }, 'messaging-device-change'); } catch (error) {
     // Concurrent retries can both inspect before the winner consumes the code.
     // Recheck only after a code rejection, never repeat writes or issue a code.
@@ -393,6 +384,7 @@ router.post(
     }));
 
     let replacedWithoutProof = false;
+    let identityVerified = false;
     const client = await measureStage('key_upload_pool', () => getClient());
     try {
       await client.query('BEGIN');
@@ -400,7 +392,7 @@ router.post(
 
       await measureStage('key_upload_registry', async () => {
         const existing = await client.query(
-          `SELECT identity_key_pub, signed_prekey_id, signed_prekey_pub, signed_prekey_sig, owner_session_id
+          `SELECT identity_key_pub, signed_prekey_id, signed_prekey_pub, signed_prekey_sig, owner_session_id, identity_verified_at
            FROM device_keys WHERE user_id = $1 AND revoked_at IS NULL FOR UPDATE`,
           [userId],
         );
@@ -411,6 +403,7 @@ router.post(
               !old.signed_prekey_pub.equals(spkPub) || !old.signed_prekey_sig.equals(spkSig)) {
             throw keyConflict();
           }
+          identityVerified = old.owner_session_id !== null && old.identity_verified_at !== null;
         } else {
           // A legacy local identity has no recorded owner. It may only reconcile
           // with this account's existing registry, not silently register elsewhere.
@@ -425,13 +418,14 @@ router.post(
           const credential = req.body.refresh_token;
           const ownerSession = await currentSession(client, userId, credential);
           if (credential && !ownerSession) {
-            throw new AppError(409, 'Refresh the current session and retry.', undefined, 'key_session_changed');
+            throw sessionChanged();
           }
-          if (!ownerSession) {
-            const { rows: previous } = await client.query(
-              `SELECT identity_key_pub FROM device_keys WHERE user_id = $1
-               ORDER BY revoked_at DESC NULLS LAST LIMIT 1`, [userId]);
-            replacedWithoutProof = previous.length > 0 && !previous[0].identity_key_pub.equals(identityPub);
+          const { rows: previous } = await client.query(
+            `SELECT identity_key_pub FROM device_keys WHERE user_id = $1
+             ORDER BY revoked_at DESC NULLS LAST LIMIT 1`, [userId]);
+          if (previous.length && !previous[0].identity_key_pub.equals(identityPub)) {
+            replacedWithoutProof = !ownerSession;
+            await bumpGroupEpochs(client, userId);
           }
           await client.query(
             `INSERT INTO device_keys
@@ -456,6 +450,7 @@ router.post(
         message: 'Keys uploaded',
         one_time_prekey_count: otpks.length,
         kyber_prekey_count: kpks.length,
+        identity_verified: identityVerified,
         ...remaining,
       });
     } catch (err) {
@@ -466,6 +461,91 @@ router.post(
     }
   })),
 );
+
+// Counts for refilling. Reading them consumes nothing.
+router.get('/keys/status', asyncHandler(async (req: any, res: any) => {
+  const userId = req.user!.userId;
+  const { rows: [active] } = await query(
+    `SELECT identity_key_pub, owner_session_id, identity_verified_at FROM device_keys
+     WHERE user_id = $1 AND revoked_at IS NULL`, [userId]);
+  res.set('Cache-Control', 'private, no-store').json({
+    identity_key_pub: active?.identity_key_pub.toString('base64') ?? null,
+    identity_verified: !!active?.owner_session_id && !!active.identity_verified_at,
+    ...await remainingPrekeys({ query }, userId),
+  });
+}));
+
+const claimExpired = () => new AppError(409, 'Request a new challenge and retry.', undefined, 'key_claim_expired');
+
+export const claimMessage = (userId: string, registrationId: string, nonce: Buffer) =>
+  Buffer.from(['aside-device-claim-v1', userId, registrationId, nonce.toString('base64')].join('\n'));
+
+router.post('/keys/challenge', writeLimit, asyncHandler(async (req: any, res: any) => {
+  const userId = req.user!.userId;
+  if (req.body?.owner_user_id !== userId) throw new AppError(403, 'Encryption keys belong to a different account');
+  const identity = decodeBytes(req.body.identity_key_pub, 33, 'identity_key_pub');
+  const nonce = crypto.randomBytes(32);
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    await lockRegistry(client, userId);
+    const sessionId = await currentSession(client, userId, req.body.refresh_token);
+    if (!sessionId) throw sessionChanged();
+    const { rows: [active] } = await client.query(
+      'SELECT id, identity_key_pub FROM device_keys WHERE user_id = $1 AND revoked_at IS NULL', [userId]);
+    if (!active) throw new AppError(404, 'No active key set');
+    if (!active.identity_key_pub.equals(identity)) throw keyConflict();
+    await client.query(
+      `INSERT INTO device_key_challenges (session_id, user_id, device_key_id, nonce, expires_at)
+       VALUES ($1, $2, $3, $4, clock_timestamp() + INTERVAL '2 minutes')
+       ON CONFLICT (session_id) DO UPDATE SET device_key_id = EXCLUDED.device_key_id,
+         nonce = EXCLUDED.nonce, expires_at = EXCLUDED.expires_at`,
+      [sessionId, userId, active.id, nonce]);
+    await client.query('COMMIT');
+    res.set('Cache-Control', 'private, no-store').json({
+      challenge: nonce.toString('base64'), registration_id: active.id,
+    });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally { client.release(); }
+}));
+
+// Binds the active registration to this login after the device signs the
+// challenge. Keys are unchanged, so peers and group epochs are unaffected.
+router.post('/keys/claim', writeLimit, asyncHandler(async (req: any, res: any) => {
+  const userId = req.user!.userId;
+  if (req.body?.owner_user_id !== userId) throw new AppError(403, 'Encryption keys belong to a different account');
+  const nonce = decodeBytes(req.body.challenge, 32, 'challenge');
+  const signature = decodeBytes(req.body.signature, 64, 'signature');
+  const client = await getClient();
+  let claimed = false;
+  try {
+    await client.query('BEGIN');
+    await lockRegistry(client, userId);
+    const sessionId = await currentSession(client, userId, req.body.refresh_token);
+    if (!sessionId) throw sessionChanged();
+    const { rows: [challenge] } = await client.query(
+      `DELETE FROM device_key_challenges WHERE session_id = $1 AND user_id = $2 AND nonce = $3
+       RETURNING device_key_id, expires_at > clock_timestamp() AS live`, [sessionId, userId, nonce]);
+    const { rows: [active] } = await client.query(
+      'SELECT id, identity_key_pub FROM device_keys WHERE user_id = $1 AND revoked_at IS NULL', [userId]);
+    if (challenge?.live && active?.id === challenge.device_key_id &&
+        verifyIdentitySignature(active.identity_key_pub, claimMessage(userId, active.id, nonce), signature)) {
+      await client.query(
+        'UPDATE device_keys SET owner_session_id = $2, identity_verified_at = now() WHERE id = $1',
+        [active.id, sessionId]);
+      claimed = true;
+    }
+    // Committed on failure too, so a challenge is never tried twice.
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally { client.release(); }
+  if (!claimed) throw claimExpired();
+  res.set('Cache-Control', 'private, no-store').json({ identity_verified: true });
+}));
 
 // Read-only allocation bounds for this account's unchanged identity + signed
 // prekey. These are key-protocol values, never diagnostic/metric labels. No

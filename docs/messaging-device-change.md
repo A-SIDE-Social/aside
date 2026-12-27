@@ -46,6 +46,25 @@ Since migration 033, uploads that include `refresh_token` (1.8 and later) set
 account gets an email if the identity changes. The server also checks the
 signed prekey signature, and limits bundle fetches to five per peer per day.
 
+## Proving the device holds its keys
+
+Since migration 034 and app version 1.9, a device signs a short-lived server
+challenge with its identity key. A valid signature sets `identity_verified_at`
+and moves the registration to the current login session. Signing in again on
+the same phone therefore needs no email code. Registrations without a
+signature keep working; `identity_verified_at` shows how many are left.
+
+## Trusting a contact's key
+
+Since 1.9 a contact's new identity isn't used until the person accepts it.
+Until then nothing is sent to that contact, and their new messages wait. A
+first message is read only if its key matches the one the server has for the
+sender. Group keys that can't be used yet are kept for up to 60 days.
+
+Each message changes several saved values: the session, the used prekey, the
+trusted identity and the text. They're written as one journaled update that
+finishes on the next launch if the app is stopped halfway.
+
 ## Self-hosted upgrade
 
 Apply `032_key_registry_session.sql` before serving this API version. It adds
@@ -57,7 +76,8 @@ Deploy the compatible API before distributing the app update. After recovered
 registrations exist, **do not roll back to a server that ignores ownership**.
 Leave the additive columns intact. Use a forward fix or an ownership-aware
 rollback build that retains code-purpose checks and blocks unsafe registry
-writes. Back up and test migrations using the instance's normal procedure.
+writes. `034_self_service_account.sql` is additive too, and the previous API
+version runs on it. Back up and test migrations using the instance's normal procedure.
 
 ## Verification
 

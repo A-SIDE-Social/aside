@@ -3,9 +3,12 @@ import { v4 as uuidv4 } from 'uuid';
 import { query, getClient } from '../db/pool';
 import { asyncHandler, isMutualFollow, presentOwnAccount, resolveAvatarUrl } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
-import { permanentlyDeleteUser } from '../services/userDeletion';
+import { deleteUserWith } from '../services/userDeletion';
+import { requestEmailOtp, verifyEmailOtp } from '../services/emailOtp';
+import { sendAccountDeletedNotice } from '../email';
+import { currentSession, sessionChanged } from '../lib/session';
 import { processMediaDeletionQueue } from '../services/mediaDeletion';
-import { keyBundleLimit, usernameLookupLimit } from '../middleware/rateLimit';
+import { authLimit, keyBundleLimit, usernameLookupLimit } from '../middleware/rateLimit';
 import { getPlanLimits, LIMITS, SYSTEM_USER_EMAIL } from '../constants';
 import { config } from '../config';
 import { getPresignedUploadUrl } from '../storage';
@@ -13,8 +16,11 @@ import { SLUG_REGEX } from '../lib/slugs';
 import { claimMediaKeys, isAvatarKey, recordUpload } from '../lib/mediaOwnership';
 import { normalizeDisplayName } from '../lib/displayName';
 import { writeLimit } from '../middleware/rateLimit';
+import emailChangeRouter from './emailChange';
 
 const router = Router();
+
+router.use('/me/email', emailChangeRouter);
 
 async function canFetchKeyBundle(requesterId: string, targetId: string): Promise<boolean> {
   if (requesterId === targetId) return false;
@@ -353,14 +359,38 @@ router.post(
   }),
 );
 
+// Deletion is confirmed by email so a borrowed or stolen phone isn't enough.
+router.post('/me/deletion-code', authLimit, asyncHandler(async (req: any, res: any) => {
+  const { userId } = req.user!;
+  if (!await currentSession({ query }, userId, req.body?.refresh_token)) throw sessionChanged();
+  await requestEmailOtp(await deletableAccount(userId), 'account-deletion');
+  res.json({ message: 'Code sent' });
+}));
+
+async function deletableAccount(userId: string): Promise<string> {
+  if (config.adminUserIds.includes(userId)) throw new AppError(403, 'Admins can’t delete their own account.');
+  const { rows } = await query('SELECT email FROM users WHERE id = $1 AND deleted_at IS NULL', [userId]);
+  if (!rows[0]) throw new AppError(404, 'User not found');
+  if (!rows[0].email) throw new AppError(409, `Contact ${config.supportEmail} to delete this account.`);
+  return rows[0].email;
+}
+
 // DELETE /me - Permanently delete the current account
 router.delete(
   '/me',
+  authLimit,
   asyncHandler(async (req: any, res: any) => {
-    const userId = req.user!.userId;
-
-    const deleted = await permanentlyDeleteUser(userId);
-    if (!deleted) throw new AppError(404, 'User not found');
+    const { userId } = req.user!;
+    const { code, refresh_token } = req.body ?? {};
+    if (typeof code !== 'string' || !/^\d{6}$/.test(code)) {
+      throw new AppError(400, 'Enter the six-digit email code', 'otp_incorrect', 'otp_invalid');
+    }
+    const email = await deletableAccount(userId);
+    await verifyEmailOtp(email, code, async client => {
+      if (!await currentSession(client, userId, refresh_token)) throw sessionChanged();
+      if (!await deleteUserWith(client, userId)) throw new AppError(404, 'User not found');
+    }, 'account-deletion');
+    void sendAccountDeletedNotice(email).catch(() => { console.warn('[Email] Deletion notice failed'); });
 
     // Relational deletion has committed. Object storage is intentionally
     // processed afterward; failures leave durable queue rows for retry and
@@ -382,7 +412,7 @@ router.get('/:id/key-identity', asyncHandler(async (req: any, res: any) => {
     throw new AppError(403, 'A connection or shared conversation is required');
   }
   const row = (await query('SELECT identity_key_pub FROM device_keys WHERE user_id=$1 AND revoked_at IS NULL', [req.params.id])).rows[0];
-  if (!row) throw new AppError(404, 'No active key set for this user');
+  if (!row) throw new AppError(404, 'No active key set for this user', undefined, 'peer_keys_unavailable');
   res.set('Cache-Control', 'private, no-store').json({ identity_key_pub: row.identity_key_pub.toString('base64') });
 }));
 
@@ -441,7 +471,7 @@ router.get(
       );
       if (keysResult.rows.length === 0) {
         await client.query('ROLLBACK');
-        throw new AppError(404, 'No active key set for this user');
+        throw new AppError(404, 'No active key set for this user', undefined, 'peer_keys_unavailable');
       }
       const dk = keysResult.rows[0];
 
@@ -491,6 +521,7 @@ router.get(
         throw new AppError(
           503,
           'Target user has no Kyber prekeys available; ask them to open the app to replenish',
+          undefined, 'peer_keys_unavailable',
         );
       }
 

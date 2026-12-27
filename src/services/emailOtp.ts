@@ -12,9 +12,14 @@ export function usesReviewCode(email: string, now = Date.now()): boolean {
 }
 
 /** Both mobile and admin login share the same per-address code and cooldown. */
-export async function requestEmailOtp(email: string, purpose: EmailOtpPurpose = 'login'): Promise<void> {
+export async function requestEmailOtp(
+  email: string,
+  purpose: EmailOtpPurpose = 'login',
+  // Replaces the code email, so an address with an account looks no different.
+  sendInstead?: (email: string) => Promise<void>,
+): Promise<void> {
   const isDev = config.nodeEnv === 'development' || config.nodeEnv === 'test';
-  // Login only, never device changes.
+  // Login only.
   const skipDelivery = !!config.devOtp && (isDev || (purpose === 'login' && usesReviewCode(email)));
   const code = skipDelivery ? config.devOtp : crypto.randomInt(100000, 1000000).toString();
   const codeHash = crypto.createHash('sha256').update(code).digest('hex');
@@ -53,7 +58,8 @@ export async function requestEmailOtp(email: string, purpose: EmailOtpPurpose = 
 
   if (skipDelivery) return;
   try {
-    if (purpose === 'login') await sendOtpEmail(email, code);
+    if (sendInstead) await sendInstead(email);
+    else if (purpose === 'login') await sendOtpEmail(email, code);
     else await sendOtpEmail(email, code, purpose);
   } catch (error) {
     if (error instanceof OtpDeliveryError && error.definitelyRejected) {
