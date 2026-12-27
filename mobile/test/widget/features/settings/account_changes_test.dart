@@ -2,6 +2,7 @@ import 'package:aside/core/network/api_service.dart';
 import 'package:aside/features/settings/change_email_screen.dart';
 import 'package:aside/features/settings/delete_account_screen.dart';
 import 'package:aside/providers/auth_provider.dart';
+import 'package:aside/providers/draft_provider.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -22,6 +23,8 @@ class _Sync extends Mock implements KeyRegistrySync {}
 
 class _Socket extends Mock implements SocketService {}
 
+class _Drafts extends Mock implements DraftStorage {}
+
 DioException _refused(int status, String code) {
   final request = RequestOptions(path: '/');
   return DioException(
@@ -34,12 +37,15 @@ void main() {
   late _Api api;
   late _Storage storage;
   late _Sync sync;
+  late _Drafts drafts;
   late ProviderContainer container;
 
   setUp(() {
     api = _Api();
     storage = _Storage();
     sync = _Sync();
+    drafts = _Drafts();
+    when(() => drafts.clear(any())).thenAnswer((_) async {});
     when(() => storage.clearAll()).thenAnswer((_) async {});
     when(() => sync.resetKeys(revoke: any(named: 'revoke')))
         .thenAnswer((_) async {});
@@ -48,6 +54,7 @@ void main() {
   Future<void> open(WidgetTester tester, Widget screen,
       {String status = 'free'}) async {
     container = ProviderContainer(overrides: [
+      draftStorageProvider.overrideWithValue(drafts),
       authProvider.overrideWith(() => AuthNotifier(
             apiService: api,
             secureStorage: storage,
@@ -174,6 +181,7 @@ void main() {
       expect(container.read(authProvider).status, AuthStatus.unauthenticated);
       verify(() => sync.resetKeys(revoke: false)).called(1);
       verify(() => storage.clearAll()).called(1);
+      verify(() => drafts.clear('me')).called(1);
     });
 
     testWidgets('a refused code deletes and clears nothing', (tester) async {

@@ -116,7 +116,7 @@ class ShareViewController: UIViewController {
     @objc private func postTapped() {
         guard let imageData = sharedImageData else { return }
 
-        guard let token = readFromContainer("auth_token"),
+        guard let token = SharedLogin.token,
               let baseUrl = readFromContainer("api_base_url") else {
             showStatus("Please sign in to the app first", isError: true)
             return

@@ -366,12 +366,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           // Sign out
           AppCard(
             padding: EdgeInsets.zero,
-            child: _SettingsRow(
-              title: 'Sign Out',
-              titleColor: AppColors.error,
-              showChevron: false,
-              showDivider: false,
-              onTap: () => _confirmSignOut(context),
+            child: Column(
+              children: [
+                _SettingsRow(
+                  title: 'Sign Out Other Devices',
+                  showChevron: false,
+                  showDivider: true,
+                  onTap: () => _confirmSignOutOthers(context),
+                ),
+                _SettingsRow(
+                  title: 'Sign Out',
+                  titleColor: AppColors.error,
+                  showChevron: false,
+                  showDivider: false,
+                  onTap: () => _confirmSignOut(context),
+                ),
+              ],
             ),
           ),
 
@@ -426,6 +436,47 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final rem = minutes % 60;
     if (rem == 0) return '${hours}h';
     return '${hours}h ${rem}m';
+  }
+
+  void _confirmSignOutOthers(BuildContext context) {
+    final colors = AppColors.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: colors.border, width: 0.5),
+        ),
+        title: const Text('Sign Out Other Devices'),
+        content: const Text(
+            'Every other device signed in to your account will be signed out. '
+            'You’ll stay signed in on this one.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () async {
+              Navigator.of(ctx).pop();
+              var message = 'Other devices signed out';
+              try {
+                await ref.read(authProvider.notifier).signOutOtherDevices();
+              } catch (_) {
+                message = 'Couldn’t sign out other devices. Try again.';
+              }
+              messenger.showSnackBar(SnackBar(content: Text(message)));
+            },
+            child: Text(
+              'Sign Out',
+              style: TextStyle(color: AppColors.error),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   void _confirmSignOut(BuildContext context) {

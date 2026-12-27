@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A19000000000000000000001 /* SharedLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A19000000000000000000003 /* SharedLogin.swift */; };
+		A19000000000000000000002 /* SharedLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A19000000000000000000003 /* SharedLogin.swift */; };
 		A18000000000000000000001 /* WidgetState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18000000000000000000003 /* WidgetState.swift */; };
 		A18000000000000000000002 /* WidgetState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18000000000000000000003 /* WidgetState.swift */; };
 		09A2E30EE6EFEEFB2D159475 /* Pods_InstadamnWidgetExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA6ED9CFE59D02206B4437C0 /* Pods_InstadamnWidgetExtension.framework */; };
@@ -88,6 +90,7 @@
 		A18000000000000000000017 /* Widget.Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Flutter/Widget.Debug.xcconfig; sourceTree = SOURCE_ROOT; };
 		A18000000000000000000018 /* Widget.Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Flutter/Widget.Release.xcconfig; sourceTree = SOURCE_ROOT; };
 		A18000000000000000000019 /* Widget.Profile.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Flutter/Widget.Profile.xcconfig; sourceTree = SOURCE_ROOT; };
+		A19000000000000000000003 /* SharedLogin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/SharedLogin.swift; sourceTree = SOURCE_ROOT; };
 		A18000000000000000000003 /* WidgetState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetShared/Sources/WidgetCore/WidgetState.swift; sourceTree = SOURCE_ROOT; };
 		08B283618B422AEA47FCEFA4 /* Pods-RunnerTests.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.release.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.release.xcconfig"; sourceTree = "<group>"; };
 		0ABED6FA8CD23572E47A9E2B /* Pods-InstadamnWidgetExtension.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-InstadamnWidgetExtension.release.xcconfig"; path = "Target Support Files/Pods-InstadamnWidgetExtension/Pods-InstadamnWidgetExtension.release.xcconfig"; sourceTree = "<group>"; };
@@ -286,6 +289,7 @@
 				C22359D42F820E5900FEFA4C /* GoogleService-Info.plist */,
 				C22358072F81D3F400FEFA4C /* WidgetBridgeHandler.swift */,
 				A18000000000000000000003 /* WidgetState.swift */,
+				A19000000000000000000003 /* SharedLogin.swift */,
 				C2C0NTAC1000000000000002 /* ContactsHandler.swift */,
 				C2SPEECH1000000000000002 /* SpeechPlugin.swift */,
 				C2SCRSHOT1000000000000002 /* ScreenshotPlugin.swift */,
@@ -666,6 +670,7 @@
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				C22358082F81D3F400FEFA4C /* WidgetBridgeHandler.swift in Sources */,
 				A18000000000000000000001 /* WidgetState.swift in Sources */,
+				A19000000000000000000001 /* SharedLogin.swift in Sources */,
 				C2C0NTAC1000000000000001 /* ContactsHandler.swift in Sources */,
 				C2SPEECH1000000000000001 /* SpeechPlugin.swift in Sources */,
 				C2SCRSHOT1000000000000001 /* ScreenshotPlugin.swift in Sources */,
@@ -676,6 +681,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A19000000000000000000002 /* SharedLogin.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

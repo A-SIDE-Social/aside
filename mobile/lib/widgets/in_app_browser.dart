@@ -26,6 +26,7 @@ class InAppBrowser extends StatefulWidget {
 class _InAppBrowserState extends State<InAppBrowser> {
   late final WebViewController _controller;
   String? _title;
+  late String _host = Uri.parse(widget.url).host;
   bool _isLoading = true;
 
   @override
@@ -36,19 +37,31 @@ class _InAppBrowserState extends State<InAppBrowser> {
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setNavigationDelegate(
         NavigationDelegate(
-          onPageStarted: (_) => setState(() => _isLoading = true),
+          onPageStarted: (url) {
+            _showHost(url);
+            if (mounted) setState(() => _isLoading = true);
+          },
+          onUrlChange: (change) => _showHost(change.url),
           onPageFinished: (_) async {
+            if (!mounted) return;
             setState(() => _isLoading = false);
-            if (_title == null) {
-              final pageTitle = await _controller.getTitle();
-              if (pageTitle != null && pageTitle.isNotEmpty && mounted) {
-                setState(() => _title = pageTitle);
-              }
-            }
+            if (widget.title != null) return;
+            final pageTitle = await _controller.getTitle();
+            if (mounted) setState(() => _title = pageTitle);
           },
         ),
       )
       ..loadRequest(Uri.parse(widget.url));
+  }
+
+  /// The address bar always names the site on screen, not the one first opened.
+  void _showHost(String? url) {
+    final host = Uri.tryParse(url ?? '')?.host;
+    if (!mounted || host == null || host == _host) return;
+    setState(() {
+      _host = host;
+      _title = null;
+    });
   }
 
   @override
@@ -60,7 +73,7 @@ class _InAppBrowserState extends State<InAppBrowser> {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (_title != null)
+            if (_title?.isNotEmpty ?? false)
               Text(
                 _title!,
                 style: const TextStyle(fontSize: 15),
@@ -68,7 +81,7 @@ class _InAppBrowserState extends State<InAppBrowser> {
                 overflow: TextOverflow.ellipsis,
               ),
             Text(
-              Uri.parse(widget.url).host,
+              _host,
               style: TextStyle(
                 fontSize: 12,
                 color: colors.textTertiary,

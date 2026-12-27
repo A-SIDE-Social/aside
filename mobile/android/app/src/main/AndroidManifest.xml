@@ -9,7 +9,10 @@
     <application
         android:label="A/SIDE"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules">
         <activity
             android:name="org.lab1908.kin.kin.MainActivity"
             android:exported="true"

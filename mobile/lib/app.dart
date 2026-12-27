@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import 'core/cache/image_cache_manager.dart';
 import 'core/config/app_theme.dart';
 import 'features/widgets/widget_setup_screen.dart';
 import 'providers/widget_sources_provider.dart';
@@ -123,6 +124,7 @@ final _authListenableProvider = Provider<_AuthNotifierListenable>((ref) {
     final userChanged = prevId != nextId;
     final signedOut = prev?.status == AuthStatus.authenticated &&
         next.status != AuthStatus.authenticated;
+    if (userChanged && prevId != null) unawaited(clearImageCaches());
     if (userChanged || signedOut) {
       ref.invalidate(feedNotifierProvider);
       ref.invalidate(groupsWithMembersProvider);
@@ -519,6 +521,7 @@ class _AsideAppState extends ConsumerState<AsideApp>
         // deleted our device-token row while the app was not running.
         unawaited(ref.read(authProvider.notifier).reregisterPushToken());
         unawaited(ref.read(authProvider.notifier).refillPrekeys());
+        unawaited(ref.read(authProvider.notifier).reconnectSocket());
       }
     } else if (state == AppLifecycleState.paused) {
       usage.pauseSession();

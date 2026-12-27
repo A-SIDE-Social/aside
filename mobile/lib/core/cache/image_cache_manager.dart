@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 
 /// Shared on-disk cache for all `CachedNetworkImage` widgets in the app.
@@ -15,6 +16,20 @@ class AppImageCacheManager {
       maxNrOfCacheObjects: 1500,
     ),
   );
+}
+
+/// Removes photos and videos saved for the signed-out account.
+Future<void> clearImageCaches() async {
+  for (final open in [
+    () => AppImageCacheManager.instance,
+    DefaultCacheManager.new,
+  ]) {
+    try {
+      await open().emptyCache();
+    } catch (_) {
+      debugPrint('Saved photos could not be cleared');
+    }
+  }
 }
 
 /// Cache key for a media URL: the URL without its query string.

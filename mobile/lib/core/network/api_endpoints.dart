@@ -6,6 +6,7 @@ class ApiEndpoints {
   static const verifyOtp = '$base/auth/verify-otp';
   static const refreshToken = '$base/auth/refresh';
   static const logout = '$base/auth/session';
+  static const endOtherSessions = '$base/auth/sessions/end-others';
 
   // Users
   static const me = '$base/users/me';
@@ -91,8 +92,6 @@ class ApiEndpoints {
   static String conversationById(String id) => '$base/conversations/$id';
   static String conversation(String id) => '$base/conversations/$id';
   static String messages(String id) => '$base/conversations/$id/messages';
-  static String conversationUploadUrl(String id) =>
-      '$base/conversations/$id/upload-url';
   static String markRead(String id) => '$base/conversations/$id/read';
   static String conversationMembers(String id) =>
       '$base/conversations/$id/members';

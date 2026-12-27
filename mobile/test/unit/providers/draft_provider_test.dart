@@ -125,6 +125,22 @@ void main() {
     expect(await File(saved.localFilePaths.first).exists(), false);
   });
 
+  test('clearing an account removes its drafts and files only', () async {
+    final storage = DraftStorage(directory: () async => directory);
+    final photo = File('${directory.path}/camera.jpg')..writeAsBytesSync([1]);
+    final mine =
+        await storage.preserveMedia('alice', _draft('a', paths: [photo.path]));
+    final theirs =
+        await storage.preserveMedia('bob', _draft('b', paths: [photo.path]));
+    await storage.write('alice', [mine]);
+    await storage.write('bob', [theirs]);
+    await storage.clear('alice');
+    expect(await storage.read('alice'), isEmpty);
+    expect(File(mine.localFilePaths.single).existsSync(), isFalse);
+    expect(await storage.read('bob'), hasLength(1));
+    expect(File(theirs.localFilePaths.single).existsSync(), isTrue);
+  });
+
   test('account switching never shows another account’s drafts', () async {
     final notifier = open();
     await notifier.saveDraft(_draft('alice-draft'));

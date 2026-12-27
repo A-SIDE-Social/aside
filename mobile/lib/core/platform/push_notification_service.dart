@@ -84,8 +84,6 @@ class PushNotificationService {
       if (initial != null) {
         _handleNotificationTap(initial);
       }
-
-      debugPrint('[Push] FCM Token: $token');
     } catch (_) {
       if (generation == _generation) _initialized = false;
       rethrow;
@@ -96,7 +94,6 @@ class PushNotificationService {
   /// hand it off to the router via [pendingDeepLinkProvider].
   void _handleNotificationTap(RemoteMessage message) {
     final route = routeForNotificationData(message.data);
-    debugPrint('[Push] Tap route: $route data=${message.data}');
     if (route != null) _onDeepLink(route);
   }
 
@@ -106,8 +103,8 @@ class PushNotificationService {
       final platform = Platform.isIOS ? 'ios' : 'android';
       await _apiService.registerDeviceToken(token, platform);
       debugPrint('[Push] Token registered');
-    } catch (e) {
-      debugPrint('[Push] Token registration failed: $e');
+    } catch (_) {
+      debugPrint('[Push] Token registration failed');
     }
   }
 
@@ -123,35 +120,39 @@ class PushNotificationService {
       if (token == null) return;
       _currentToken = token;
       await _registerToken(token);
-    } catch (e) {
-      debugPrint('[Push] reregister failed: $e');
+    } catch (_) {
+      debugPrint('[Push] Token registration failed');
     }
   }
 
   /// Handle messages received while the app is in the foreground.
   void _handleForegroundMessage(RemoteMessage message) {
-    debugPrint('[Push] Foreground message: ${message.notification?.title}');
     final postId = message.data['post_id'];
     if (message.data['type'] == 'new_post' && postId is String) {
       _onNewPost?.call(postId);
     }
   }
 
-  /// Unregister the token on logout.
-  Future<void> unregister() async {
+  /// Stop listening, so the next sign-in starts fresh and registers again.
+  Future<void> stop() async {
     _generation++;
     _initialized = false;
+    _currentToken = null;
     await _tokenSubscription?.cancel();
     await _messageSubscription?.cancel();
     await _tapSubscription?.cancel();
-    if (_currentToken != null) {
-      try {
-        await _apiService.unregisterDeviceToken(_currentToken!);
-        debugPrint('[Push] Token unregistered');
-      } catch (e) {
-        debugPrint('[Push] Token unregister failed: $e');
-      }
+  }
+
+  /// Stop, and tell the server to forget this device's token. Needs a
+  /// signed-in session.
+  Future<void> unregister() async {
+    final token = _currentToken;
+    await stop();
+    if (token == null) return;
+    try {
+      await _apiService.unregisterDeviceToken(token);
+    } catch (_) {
+      debugPrint('[Push] Token unregister failed');
     }
-    _currentToken = null;
   }
 }

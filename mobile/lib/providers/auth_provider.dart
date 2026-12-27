@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -17,6 +18,7 @@ import '../core/services/socket_service.dart';
 import '../core/storage/secure_storage.dart';
 import '../models/user.dart';
 import 'crypto_provider.dart';
+import 'draft_provider.dart';
 import 'socket_provider.dart';
 import 'feed_updates_provider.dart';
 
@@ -186,9 +188,22 @@ class AuthNotifier extends Notifier<AuthState> {
   Future<void> _connectSocket() async {
     final service = _socketService;
     if (service == null) return;
+    if (await _secureStorage.getAuthToken() == null) return;
+    service.connect(_freshAuthToken);
+  }
+
+  Future<String?> _freshAuthToken() async {
     final token = await _secureStorage.getAuthToken();
-    if (token == null) return;
-    service.connect(token);
+    if (token == null || !accessTokenExpired(token)) return token;
+    await refreshSession();
+    return _secureStorage.getAuthToken();
+  }
+
+  /// Live updates stop while the app is in the background, and again if the
+  /// server ends the connection. Pick them up when the user comes back.
+  Future<void> reconnectSocket() async {
+    if (_socketService?.isConnected ?? true) return;
+    await _connectSocket();
   }
 
   /// Fire-and-forget E2EE key bootstrap. Safe to call on every
@@ -517,11 +532,19 @@ class AuthNotifier extends Notifier<AuthState> {
   /// Deliberate user sign-out: best-effort server cleanup, then local cleanup.
   Future<void> signOut() => _beginSignOut(performServerCleanup: true);
 
+  Future<void> signOutOtherDevices() => _apiService.endOtherSessions();
+
   Future<void> requestAccountDeletion() => _apiService.requestAccountDeletion();
 
   /// Deletes the account, then clears everything it left on this device.
   Future<void> deleteAccount(String code) async {
+    final owner = state.user?.id;
     await _apiService.deleteMe(code);
+    try {
+      if (owner != null) await ref.read(draftStorageProvider).clear(owner);
+    } catch (_) {
+      debugPrint('Drafts could not be cleared');
+    }
     try {
       await _keyRegistrySync?.resetKeys(revoke: false);
     } catch (_) {
@@ -554,6 +577,9 @@ class AuthNotifier extends Notifier<AuthState> {
         await _keyRegistrySync?.resetKeys();
       } catch (_) {}
       try {
+        await _pushService?.unregister();
+      } catch (_) {}
+      try {
         final refreshToken = await _secureStorage.getRefreshToken();
         if (refreshToken != null) {
           await _apiService.logout(refreshToken);
@@ -561,8 +587,9 @@ class AuthNotifier extends Notifier<AuthState> {
       } catch (_) {
         // Best-effort server logout; continue clearing local state.
       }
+    } else {
       try {
-        await _pushService?.unregister();
+        await _pushService?.stop();
       } catch (_) {}
     }
     _socketService?.disconnect();
@@ -587,6 +614,20 @@ class AuthNotifier extends Notifier<AuthState> {
   /// Update the local user after a profile edit without re-fetching.
   void setUser(User user) {
     state = AuthState(status: AuthStatus.authenticated, user: user);
+  }
+}
+
+/// Reads the expiry inside the token. Anything unreadable counts as expired.
+@visibleForTesting
+bool accessTokenExpired(String token) {
+  try {
+    final payload = jsonDecode(utf8.decode(
+        base64Url.decode(base64Url.normalize(token.split('.')[1])))) as Map;
+    final expiry =
+        DateTime.fromMillisecondsSinceEpoch((payload['exp'] as int) * 1000);
+    return !DateTime.now().add(const Duration(seconds: 30)).isBefore(expiry);
+  } catch (_) {
+    return true;
   }
 }
 

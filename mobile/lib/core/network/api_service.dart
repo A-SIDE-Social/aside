@@ -126,6 +126,10 @@ class ApiService {
     return response.data;
   }
 
+  /// Signs out every device except this one.
+  Future<void> endOtherSessions() =>
+      _client.sendForKeySession('POST', ApiEndpoints.endOtherSessions, {});
+
   // ---------------------------------------------------------------------------
   // Users — backend wraps in { user: ... }
   // ---------------------------------------------------------------------------
@@ -757,17 +761,6 @@ class ApiService {
       },
     );
     return response.data['message'];
-  }
-
-  Future<dynamic> getConversationUploadUrl(
-    String conversationId,
-    String contentType,
-  ) async {
-    final response = await _dio.get(
-      ApiEndpoints.conversationUploadUrl(conversationId),
-      queryParameters: {'content_type': contentType},
-    );
-    return response.data;
   }
 
   Future<dynamic> markAsRead(String conversationId) async {

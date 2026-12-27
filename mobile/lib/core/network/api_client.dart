@@ -151,6 +151,7 @@ class ApiClient {
     final paths = {
       if (method == 'DELETE') ApiEndpoints.me,
       ApiEndpoints.accountDeletionCode,
+      ApiEndpoints.endOtherSessions,
       ApiEndpoints.deviceKeysUpload,
       ApiEndpoints.deviceKeysReplenish,
       ApiEndpoints.deviceKeysRotateSigned,
