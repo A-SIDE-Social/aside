@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import crypto from 'crypto';
 import { PoolClient } from 'pg';
-import { query } from '../db/pool';
-import { generateAccessToken, generateRefreshToken } from '../middleware/auth';
+import { inTransaction, query } from '../db/pool';
+import { authenticate, generateAccessToken, generateRefreshToken } from '../middleware/auth';
 import { authLimit } from '../middleware/rateLimit';
 import { asyncHandler, presentOwnAccount } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
@@ -13,6 +13,8 @@ import { generateUniqueSlug, extractSlug, extractLegacyCode, SLUG_REGEX } from '
 import { normalizeDisplayName } from '../lib/displayName';
 import { normalizeEmail } from '../lib/emailAddress';
 import { newSessionCredential, refreshSession, sessionIdleDays } from '../services/refreshSession';
+import { currentSession, sessionChanged } from '../lib/session';
+import { closeEndedConnections } from '../socket';
 import {
   sendPush,
   getTokensForUsers,
@@ -333,8 +335,8 @@ async function allocateInvitesWith(
  * Issue JWTs and store refresh token.
  */
 async function issueTokens(client: PoolClient, userId: string, rotating = false) {
-  const accessToken = generateAccessToken(userId);
   const sessionId = crypto.randomUUID();
+  const accessToken = generateAccessToken(userId, sessionId);
   const refreshToken = rotating ? newSessionCredential(sessionId) : generateRefreshToken(userId);
 
   const hashedToken = hashToken(refreshToken);
@@ -421,13 +423,33 @@ router.delete(
     // must not create new credentials as a side effect. Unknown tokens receive
     // the same idempotent response. Resolve a stable ID before a racing rotate.
     const hashedToken = hashToken(refresh_token);
-    const session = (await query(`SELECT id FROM refresh_tokens WHERE
+    const session = (await query(`SELECT id, user_id FROM refresh_tokens WHERE
       token_hash = $1 OR id = (SELECT session_id FROM refresh_token_rotations WHERE token_hash = $1)`,
     [hashedToken])).rows[0];
-    if (session) await query('DELETE FROM refresh_tokens WHERE id = $1', [session.id]);
+    if (session) {
+      await query('DELETE FROM refresh_tokens WHERE id = $1', [session.id]);
+      closeEndedConnections(session.user_id);
+    }
 
     res.json({ message: 'Session ended' });
   }),
 );
+
+// POST /sessions/end-others - Sign out everywhere except this device
+router.post('/sessions/end-others', authLimit, authenticate, asyncHandler(async (req: any, res: any) => {
+  const { userId } = req.user!;
+  const ended = await inTransaction(async (client) => {
+    const sessionId = await currentSession(client, userId, req.body?.refresh_token);
+    if (!sessionId) throw sessionChanged();
+    const { rowCount } = await client.query(
+      `UPDATE refresh_tokens SET revoked_at = now()
+       WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL AND expires_at > now()`, [userId, sessionId]);
+    await client.query('DELETE FROM device_tokens WHERE user_id = $1 AND session_id IS DISTINCT FROM $2',
+      [userId, sessionId]);
+    return rowCount ?? 0;
+  });
+  closeEndedConnections(userId);
+  res.json({ ended });
+}));
 
 export default router;

@@ -74,7 +74,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.12.0';
 
   @override
-  int get rustContentHash => -141737482;
+  int get rustContentHash => -941617901;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -107,6 +107,8 @@ abstract class RustLibApi extends BaseApi {
       required String remoteUserId,
       required List<int> ownIdentitySerialized,
       required int ownRegistrationId,
+      Uint8List? sessionSerialized,
+      required List<int> trustedIdentity,
       required List<Uint8List> signedPrekeyRecordsSerialized,
       required List<Uint8List> oneTimePrekeyRecordsSerialized,
       required List<Uint8List> kyberPrekeyRecordsSerialized,
@@ -118,6 +120,7 @@ abstract class RustLibApi extends BaseApi {
       required List<int> ownIdentitySerialized,
       required int ownRegistrationId,
       required List<int> sessionSerialized,
+      required List<int> trustedIdentity,
       required List<int> ciphertext});
 
   int crateApiIdentityDeriveRegistrationId(
@@ -129,6 +132,7 @@ abstract class RustLibApi extends BaseApi {
       required List<int> ownIdentitySerialized,
       required int ownRegistrationId,
       required List<int> sessionSerialized,
+      required List<int> trustedIdentity,
       required List<int> plaintext});
 
   Uint8List crateApiAttachmentsEncryptAttachment(
@@ -176,11 +180,23 @@ abstract class RustLibApi extends BaseApi {
       required List<int> peerKyberPrekeyPub,
       required List<int> peerKyberPrekeySig});
 
+  PrekeyMessageInfo crateApiSession1To1PrekeyMessageInfo(
+      {required List<int> ciphertext});
+
   Uint8List crateApiSessionGroupProcessGroupSenderKey(
       {required String senderUserId,
       required String conversationId,
       required List<int> skdmBytes,
       Uint8List? existingSenderRecord});
+
+  Uint8List? crateApiSession1To1SessionRemoteIdentity(
+      {required List<int> sessionSerialized});
+
+  Uint8List crateApiIdentitySignDeviceClaim(
+      {required List<int> identitySerialized,
+      required String userId,
+      required String registrationId,
+      required String challenge});
 
   bool crateApiPrekeysVerifySignedPrekey(
       {required List<int> identityPublic,
@@ -316,6 +332,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       required String remoteUserId,
       required List<int> ownIdentitySerialized,
       required int ownRegistrationId,
+      Uint8List? sessionSerialized,
+      required List<int> trustedIdentity,
       required List<Uint8List> signedPrekeyRecordsSerialized,
       required List<Uint8List> oneTimePrekeyRecordsSerialized,
       required List<Uint8List> kyberPrekeyRecordsSerialized,
@@ -327,6 +345,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_String(remoteUserId, serializer);
         sse_encode_list_prim_u_8_loose(ownIdentitySerialized, serializer);
         sse_encode_u_32(ownRegistrationId, serializer);
+        sse_encode_opt_list_prim_u_8_strict(sessionSerialized, serializer);
+        sse_encode_list_prim_u_8_loose(trustedIdentity, serializer);
         sse_encode_list_list_prim_u_8_strict(
             signedPrekeyRecordsSerialized, serializer);
         sse_encode_list_list_prim_u_8_strict(
@@ -346,6 +366,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         remoteUserId,
         ownIdentitySerialized,
         ownRegistrationId,
+        sessionSerialized,
+        trustedIdentity,
         signedPrekeyRecordsSerialized,
         oneTimePrekeyRecordsSerialized,
         kyberPrekeyRecordsSerialized,
@@ -363,6 +385,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           "remoteUserId",
           "ownIdentitySerialized",
           "ownRegistrationId",
+          "sessionSerialized",
+          "trustedIdentity",
           "signedPrekeyRecordsSerialized",
           "oneTimePrekeyRecordsSerialized",
           "kyberPrekeyRecordsSerialized",
@@ -377,6 +401,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       required List<int> ownIdentitySerialized,
       required int ownRegistrationId,
       required List<int> sessionSerialized,
+      required List<int> trustedIdentity,
       required List<int> ciphertext}) {
     return handler.executeSync(SyncTask(
       callFfi: () {
@@ -386,6 +411,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_list_prim_u_8_loose(ownIdentitySerialized, serializer);
         sse_encode_u_32(ownRegistrationId, serializer);
         sse_encode_list_prim_u_8_loose(sessionSerialized, serializer);
+        sse_encode_list_prim_u_8_loose(trustedIdentity, serializer);
         sse_encode_list_prim_u_8_loose(ciphertext, serializer);
         return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 6)!;
       },
@@ -400,6 +426,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         ownIdentitySerialized,
         ownRegistrationId,
         sessionSerialized,
+        trustedIdentity,
         ciphertext
       ],
       apiImpl: this,
@@ -415,6 +442,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           "ownIdentitySerialized",
           "ownRegistrationId",
           "sessionSerialized",
+          "trustedIdentity",
           "ciphertext"
         ],
       );
@@ -451,6 +479,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       required List<int> ownIdentitySerialized,
       required int ownRegistrationId,
       required List<int> sessionSerialized,
+      required List<int> trustedIdentity,
       required List<int> plaintext}) {
     return handler.executeSync(SyncTask(
       callFfi: () {
@@ -460,6 +489,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_list_prim_u_8_loose(ownIdentitySerialized, serializer);
         sse_encode_u_32(ownRegistrationId, serializer);
         sse_encode_list_prim_u_8_loose(sessionSerialized, serializer);
+        sse_encode_list_prim_u_8_loose(trustedIdentity, serializer);
         sse_encode_list_prim_u_8_loose(plaintext, serializer);
         return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 8)!;
       },
@@ -474,6 +504,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         ownIdentitySerialized,
         ownRegistrationId,
         sessionSerialized,
+        trustedIdentity,
         plaintext
       ],
       apiImpl: this,
@@ -489,6 +520,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           "ownIdentitySerialized",
           "ownRegistrationId",
           "sessionSerialized",
+          "trustedIdentity",
           "plaintext"
         ],
       );
@@ -807,6 +839,31 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  PrekeyMessageInfo crateApiSession1To1PrekeyMessageInfo(
+      {required List<int> ciphertext}) {
+    return handler.executeSync(SyncTask(
+      callFfi: () {
+        final serializer = SseSerializer(generalizedFrbRustBinding);
+        sse_encode_list_prim_u_8_loose(ciphertext, serializer);
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
+      },
+      codec: SseCodec(
+        decodeSuccessData: sse_decode_prekey_message_info,
+        decodeErrorData: sse_decode_AnyhowException,
+      ),
+      constMeta: kCrateApiSession1To1PrekeyMessageInfoConstMeta,
+      argValues: [ciphertext],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateApiSession1To1PrekeyMessageInfoConstMeta =>
+      const TaskConstMeta(
+        debugName: "prekey_message_info",
+        argNames: ["ciphertext"],
+      );
+
+  @override
   Uint8List crateApiSessionGroupProcessGroupSenderKey(
       {required String senderUserId,
       required String conversationId,
@@ -819,7 +876,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_String(conversationId, serializer);
         sse_encode_list_prim_u_8_loose(skdmBytes, serializer);
         sse_encode_opt_list_prim_u_8_strict(existingSenderRecord, serializer);
-        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_list_prim_u_8_strict,
@@ -848,6 +905,67 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Uint8List? crateApiSession1To1SessionRemoteIdentity(
+      {required List<int> sessionSerialized}) {
+    return handler.executeSync(SyncTask(
+      callFfi: () {
+        final serializer = SseSerializer(generalizedFrbRustBinding);
+        sse_encode_list_prim_u_8_loose(sessionSerialized, serializer);
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 21)!;
+      },
+      codec: SseCodec(
+        decodeSuccessData: sse_decode_opt_list_prim_u_8_strict,
+        decodeErrorData: sse_decode_AnyhowException,
+      ),
+      constMeta: kCrateApiSession1To1SessionRemoteIdentityConstMeta,
+      argValues: [sessionSerialized],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateApiSession1To1SessionRemoteIdentityConstMeta =>
+      const TaskConstMeta(
+        debugName: "session_remote_identity",
+        argNames: ["sessionSerialized"],
+      );
+
+  @override
+  Uint8List crateApiIdentitySignDeviceClaim(
+      {required List<int> identitySerialized,
+      required String userId,
+      required String registrationId,
+      required String challenge}) {
+    return handler.executeSync(SyncTask(
+      callFfi: () {
+        final serializer = SseSerializer(generalizedFrbRustBinding);
+        sse_encode_list_prim_u_8_loose(identitySerialized, serializer);
+        sse_encode_String(userId, serializer);
+        sse_encode_String(registrationId, serializer);
+        sse_encode_String(challenge, serializer);
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 22)!;
+      },
+      codec: SseCodec(
+        decodeSuccessData: sse_decode_list_prim_u_8_strict,
+        decodeErrorData: sse_decode_AnyhowException,
+      ),
+      constMeta: kCrateApiIdentitySignDeviceClaimConstMeta,
+      argValues: [identitySerialized, userId, registrationId, challenge],
+      apiImpl: this,
+    ));
+  }
+
+  TaskConstMeta get kCrateApiIdentitySignDeviceClaimConstMeta =>
+      const TaskConstMeta(
+        debugName: "sign_device_claim",
+        argNames: [
+          "identitySerialized",
+          "userId",
+          "registrationId",
+          "challenge"
+        ],
+      );
+
+  @override
   bool crateApiPrekeysVerifySignedPrekey(
       {required List<int> identityPublic,
       required List<int> signedPrekeyPublic,
@@ -858,7 +976,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_list_prim_u_8_loose(identityPublic, serializer);
         sse_encode_list_prim_u_8_loose(signedPrekeyPublic, serializer);
         sse_encode_list_prim_u_8_loose(signature, serializer);
-        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
+        return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
       },
       codec: SseCodec(
         decodeSuccessData: sse_decode_bool,
@@ -1048,6 +1166,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_list_prim_u_8_strict(raw);
+  }
+
+  @protected
+  PrekeyMessageInfo dco_decode_prekey_message_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return PrekeyMessageInfo(
+      identityKey: dco_decode_list_prim_u_8_strict(arr[0]),
+      signedPrekeyId: dco_decode_u_32(arr[1]),
+      oneTimePrekeyId: dco_decode_opt_box_autoadd_u_32(arr[2]),
+      kyberPrekeyId: dco_decode_opt_box_autoadd_u_32(arr[3]),
+    );
   }
 
   @protected
@@ -1281,6 +1413,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PrekeyMessageInfo sse_decode_prekey_message_info(
+      SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_identityKey = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_signedPrekeyId = sse_decode_u_32(deserializer);
+    var var_oneTimePrekeyId = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_kyberPrekeyId = sse_decode_opt_box_autoadd_u_32(deserializer);
+    return PrekeyMessageInfo(
+        identityKey: var_identityKey,
+        signedPrekeyId: var_signedPrekeyId,
+        oneTimePrekeyId: var_oneTimePrekeyId,
+        kyberPrekeyId: var_kyberPrekeyId);
+  }
+
+  @protected
   SignedPreKey sse_decode_signed_pre_key(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_id = sse_decode_u_32(deserializer);
@@ -1474,6 +1621,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     if (self != null) {
       sse_encode_list_prim_u_8_strict(self, serializer);
     }
+  }
+
+  @protected
+  void sse_encode_prekey_message_info(
+      PrekeyMessageInfo self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_list_prim_u_8_strict(self.identityKey, serializer);
+    sse_encode_u_32(self.signedPrekeyId, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.oneTimePrekeyId, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.kyberPrekeyId, serializer);
   }
 
   @protected

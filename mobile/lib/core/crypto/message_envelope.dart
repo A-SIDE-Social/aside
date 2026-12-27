@@ -158,6 +158,8 @@ EnvelopeContent decodeEnvelope(Uint8List plaintext) {
       } catch (_) {
         return const EnvelopeContent();
       }
+    case 'handled':
+      return const EnvelopeContent();
     default:
       // Unknown type — graceful degradation, don't crash.
       return EnvelopeContent(body: text);

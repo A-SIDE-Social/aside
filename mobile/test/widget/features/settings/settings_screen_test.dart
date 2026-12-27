@@ -59,15 +59,5 @@ void main() {
       expect(find.text('Request Deactivation'), findsOneWidget);
       expect(find.textContaining('reactivate at any time'), findsOneWidget);
     });
-
-    testWidgets('Delete page shows correct content', (tester) async {
-      await tester.pumpWidget(createAccountActionPage(isDeactivate: false));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Delete Account'), findsOneWidget);
-      expect(find.text('Permanently delete your account'), findsOneWidget);
-      expect(find.text('Request Account Deletion'), findsOneWidget);
-      expect(find.textContaining('cannot be undone'), findsOneWidget);
-    });
   });
 }

@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 import 'package:aside/core/crypto/key_storage.dart';
+import 'package:aside/models/models.dart';
 import 'package:aside/src/rust/api/identity.dart';
 import 'package:aside/src/rust/api/prekeys.dart';
 
@@ -7,6 +8,65 @@ import 'package:aside/src/rust/api/prekeys.dart';
 /// coexist in the same test process without clobbering platform
 /// secure storage.
 class InMemoryKeyStorage implements KeyStorage {
+  /// Makes the next [apply] fail before it saves anything.
+  bool failNextApply = false;
+  final Map<String, GroupKeyDelivery> _deliveries = {};
+  final Map<String, Message> _waiting = {};
+
+  @override
+  Future<void> recover() async {}
+
+  @override
+  Future<void> apply(CryptoUpdate update) async {
+    if (failNextApply) {
+      failNextApply = false;
+      throw StateError('storage unavailable');
+    }
+    final peer = update.peerUserId;
+    if (update.identity != null) _peerIdentities[peer!] = update.identity!;
+    if (update.session != null) {
+      _sessions[peer!] = update.session!;
+    } else if (update.dropSession) {
+      _sessions.remove(peer);
+    }
+    _otpks.remove(update.usedOneTimePreKey);
+    _kpks.remove(update.usedKyberPreKey);
+    final sender = update.senderKey;
+    if (sender != null) {
+      _senderKeys[_sk(sender.conversationId, sender.senderUserId)] =
+          sender.record;
+    }
+    final delivery = update.delivery;
+    if (delivery != null) {
+      final key = _sk(delivery.conversationId, delivery.ownUserId);
+      _deliveries[key] = delivery.value;
+      _senderKeyEpochs[key] = delivery.value.epoch;
+    }
+    final plaintext = update.plaintext;
+    if (plaintext != null) _plaintexts[plaintext.id] = plaintext.text;
+  }
+
+  @override
+  Future<GroupKeyDelivery?> loadGroupKeyDelivery(
+          String conversationId, String ownUserId) async =>
+      _deliveries[_sk(conversationId, ownUserId)];
+
+  @override
+  Future<void> saveWaitingGroupKey(Message message) async {
+    _waiting[message.id] = message;
+  }
+
+  @override
+  Future<List<Message>> loadWaitingGroupKeys(String conversationId) async => [
+        for (final message in _waiting.values)
+          if (message.conversationId == conversationId) message
+      ];
+
+  @override
+  Future<void> deleteWaitingGroupKey(Message message) async {
+    _waiting.remove(message.id);
+  }
+
   PrekeyRecoveryState? _recovery;
   @override
   Future<PrekeyRecoveryState?> loadPrekeyRecovery() async => _recovery;

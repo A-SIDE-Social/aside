@@ -19,6 +19,19 @@ Uint8List identityPublicFromSerialized({required List<int> serialized}) =>
     RustLib.instance.api
         .crateApiIdentityIdentityPublicFromSerialized(serialized: serialized);
 
+/// Signs a server challenge to show this device holds the identity key. The
+/// text is built here so the key never signs something the server chose.
+Uint8List signDeviceClaim(
+        {required List<int> identitySerialized,
+        required String userId,
+        required String registrationId,
+        required String challenge}) =>
+    RustLib.instance.api.crateApiIdentitySignDeviceClaim(
+        identitySerialized: identitySerialized,
+        userId: userId,
+        registrationId: registrationId,
+        challenge: challenge);
+
 /// A version sentinel the Dart smoke test can read to confirm it's
 /// actually talking to our Rust lib.
 String cryptoVersion() => RustLib.instance.api.crateApiIdentityCryptoVersion();

@@ -90,6 +90,12 @@ class DraftStorage {
         voicePath: draft.voiceCaptionPath == null ? null : paths.last);
   }
 
+  Future<void> clear(String owner) async {
+    await (await SharedPreferences.getInstance()).remove(_key(owner));
+    final directory = (await _draftDirectory(owner, '')).parent;
+    if (await directory.exists()) await directory.delete(recursive: true);
+  }
+
   Future<void> removeMedia(String owner, String id) async {
     final directory = await _draftDirectory(owner, id);
     if (await directory.exists()) await directory.delete(recursive: true);

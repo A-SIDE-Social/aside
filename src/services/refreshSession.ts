@@ -5,6 +5,7 @@ import { getClient } from '../db/pool';
 import { generateAccessToken } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
 import type { FailureReason } from '../lib/failureReason';
+import { closeEndedConnections } from '../socket';
 
 export const sessionIdleDays = 365;
 const hash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
@@ -86,6 +87,7 @@ export async function refreshSession(credential: unknown, nonce: unknown) {
         await client.query('UPDATE refresh_tokens SET revoked_at = clock_timestamp() WHERE id = $1', [session.id]);
         await client.query('COMMIT');
         committed = true;
+        closeEndedConnections(session.user_id);
         throw rejected('refresh_reused');
       }
       if (previous.next_hash !== session.token_hash) {
@@ -98,12 +100,13 @@ export async function refreshSession(credential: unknown, nonce: unknown) {
         await client.query('UPDATE refresh_tokens SET revoked_at = clock_timestamp() WHERE id = $1', [session.id]);
         await client.query('COMMIT');
         committed = true;
+        closeEndedConnections(session.user_id);
         throw rejected('refresh_reused');
       }
       const next = successor(session.id, credential);
       await client.query('COMMIT');
       committed = true;
-      return { access_token: generateAccessToken(session.user_id), refresh_token: next };
+      return { access_token: generateAccessToken(session.user_id, session.id), refresh_token: next };
     }
 
     if (!rotating) {
@@ -112,7 +115,7 @@ export async function refreshSession(credential: unknown, nonce: unknown) {
       if (session.rotation_enabled) throw rejected('refresh_invalid');
       await client.query('COMMIT');
       committed = true;
-      return { access_token: generateAccessToken(session.user_id) };
+      return { access_token: generateAccessToken(session.user_id, session.id) };
     }
 
     const next = successor(session.id, credential);
@@ -135,7 +138,7 @@ export async function refreshSession(credential: unknown, nonce: unknown) {
     );
     await client.query('COMMIT');
     committed = true;
-    return { access_token: generateAccessToken(session.user_id), refresh_token: next };
+    return { access_token: generateAccessToken(session.user_id, session.id), refresh_token: next };
   } catch (error) {
     if (!committed) await client.query('ROLLBACK');
     throw error;

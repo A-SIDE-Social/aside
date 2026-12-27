@@ -4,7 +4,20 @@ A/SIDE distinguishes reversible deactivation from permanent deletion.
 
 - Deactivation sets `users.deleted_at` and can be restored by an operator.
 - Permanent deletion removes the `users` row through `permanentlyDeleteUser`.
-  The self-service API and the confirmed admin-dashboard action use this path.
+  The app and the confirmed admin-dashboard action use this path.
+
+## Deleting your own account
+
+In Settings, choose **Delete Account**. The app emails a six-digit code to the
+sign-in address, and `DELETE /v1/users/me` needs that code and the current
+refresh token. An access token alone deletes nothing. The code is used up in
+the same transaction as the deletion, then the address gets a confirmation.
+The app also clears messaging keys and cached data from the device.
+
+Deleting an account doesn't cancel an App Store or Google Play subscription.
+The app and the confirmation email say so. Accounts listed in `ADMIN_USER_IDS` can't
+delete themselves, and accounts without an email address have to contact
+support.
 
 ## Relational policy
 
@@ -51,6 +64,6 @@ net for those pre-migration objects.
 
 Use the admin dashboard's **Permanently delete account** action for support
 requests. It requires the operator to type `DELETE`, rejects self-deletion, and
-uses the same transactional service as the API. Direct SQL deletion is
+uses the same transactional service as the app. Direct SQL deletion is
 foreign-key safe and queues media, but it cannot perform group-admin handoff;
 it should be reserved for recovery work.

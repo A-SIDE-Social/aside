@@ -18,6 +18,9 @@ PeerKeyBundle peer(PublicKeyBundle b) => PeerKeyBundle(
       kyberPreKeySignature: b.kyberPreKeys.first.signature,
     );
 
+Future<String> identityOf(SignalClient client) async =>
+    base64.encode((await client.currentPublicBundle())!.identityPublic);
+
 void main() {
   final library = Platform.environment['ASIDE_CRYPTO_TEST_LIBRARY'];
   test(
@@ -42,13 +45,15 @@ void main() {
     expect(replacement.signedPreKey.public, oldBundle.signedPreKey.public);
     expect(replacement.oneTimePreKeys.first.id, 101);
     final plaintext = await bob.decryptMessageFrom(
-        'bob', 'alice', delayed.messageType, delayed.ciphertext);
+        'bob', 'alice', delayed.messageType, delayed.ciphertext,
+        fetchIdentity: () => identityOf(alice));
     expect(utf8.decode(plaintext), 'delayed');
     final reply = await bob.encryptMessageFor(
         'bob', 'alice', Uint8List.fromList(utf8.encode('reply')));
     expect(
         utf8.decode(await alice.decryptMessageFrom(
-            'alice', 'bob', reply.messageType, reply.ciphertext)),
+            'alice', 'bob', reply.messageType, reply.ciphertext,
+            fetchIdentity: () => identityOf(bob))),
         'reply');
     final session = await store.loadSession('alice');
     await bob.preparePrekeyRecovery(200, 100);
@@ -60,7 +65,8 @@ void main() {
         'alice', 'bob', Uint8List.fromList(utf8.encode('after repair')));
     expect(
         utf8.decode(await bob.decryptMessageFrom(
-            'bob', 'alice', next.messageType, next.ciphertext)),
+            'bob', 'alice', next.messageType, next.ciphertext,
+            fetchIdentity: () => identityOf(alice))),
         'after repair');
     final charlie = SignalClient(InMemoryKeyStorage());
     await charlie.generateInitialKeys(otpkCount: 3, kyberCount: 3);
@@ -70,7 +76,8 @@ void main() {
         'charlie', 'bob', Uint8List.fromList(utf8.encode('new contact')));
     expect(
         utf8.decode(await bob.decryptMessageFrom(
-            'bob', 'charlie', fresh.messageType, fresh.ciphertext)),
+            'bob', 'charlie', fresh.messageType, fresh.ciphertext,
+            fetchIdentity: () => identityOf(charlie))),
         'new contact');
   },
       skip: library == null

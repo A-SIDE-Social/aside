@@ -83,6 +83,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  PrekeyMessageInfo dco_decode_prekey_message_info(dynamic raw);
+
+  @protected
   SignedPreKey dco_decode_signed_pre_key(dynamic raw);
 
   @protected
@@ -157,6 +160,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  PrekeyMessageInfo sse_decode_prekey_message_info(
+      SseDeserializer deserializer);
 
   @protected
   SignedPreKey sse_decode_signed_pre_key(SseDeserializer deserializer);
@@ -239,6 +246,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_list_prim_u_8_strict(
       Uint8List? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_prekey_message_info(
+      PrekeyMessageInfo self, SseSerializer serializer);
 
   @protected
   void sse_encode_signed_pre_key(SignedPreKey self, SseSerializer serializer);

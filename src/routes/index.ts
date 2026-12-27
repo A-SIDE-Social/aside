@@ -1,6 +1,6 @@
-import { Router } from 'express';
+import { json, Router } from 'express';
 import { config } from '../config';
-import { authenticate } from '../middleware/auth';
+import { authenticate, authenticateAfterSignOut } from '../middleware/auth';
 import { deviceRevokeLimit, writeLimit } from '../middleware/rateLimit';
 import authRouter from './auth';
 import usersRouter from './users';
@@ -15,7 +15,7 @@ import commentsRouter from './comments';
 import storiesRouter from './stories';
 import conversationsRouter from './conversations';
 import groupsRouter from './groups';
-import devicesRouter from './devices';
+import devicesRouter, { unregisterPushToken } from './devices';
 import dmAttachmentsRouter from './dm_attachments';
 import contactsRouter from './contacts';
 import webhooksRouter from './webhooks';
@@ -57,9 +57,11 @@ router.use('/conversations', authenticate, conversationsRouter);
 router.use('/lists', authenticate, groupsRouter);
 router.use('/groups', authenticate, groupsRouter);
 router.post('/devices/revoke', deviceRevokeLimit);
-router.use('/devices', authenticate, devicesRouter);
+// Released apps end the session before they remove their push token.
+router.delete('/devices/token', authenticateAfterSignOut, json(), unregisterPushToken);
+router.use('/devices', authenticate, json({ limit: '512kb' }), devicesRouter);
 router.use('/dm-attachments', authenticate, dmAttachmentsRouter);
-router.use('/contacts', authenticate, contactsRouter);
+router.use('/contacts', authenticate, json({ limit: '5mb' }), contactsRouter);
 router.use('/subscriptions', authenticate, subscriptionsRouter);
 router.use('/', commentsRouter); // comments handles its own auth; routes: /posts/:id/comments, /comments/:id
 // Reactions: /posts/:id/reactions/toggle + /posts/:id/reactions/:emoji/users.

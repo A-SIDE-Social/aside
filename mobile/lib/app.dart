@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import 'core/cache/image_cache_manager.dart';
 import 'core/config/app_theme.dart';
 import 'features/widgets/widget_setup_screen.dart';
 import 'providers/widget_sources_provider.dart';
@@ -30,6 +31,8 @@ import 'features/post/post_detail_screen.dart';
 import 'features/contacts/contact_sync_screen.dart';
 import 'features/profile/connections_screen.dart';
 import 'features/profile/profile_screen.dart';
+import 'features/settings/change_email_screen.dart';
+import 'features/settings/delete_account_screen.dart';
 import 'features/settings/edit_profile_name_screen.dart';
 import 'features/settings/notification_preferences_screen.dart';
 import 'features/settings/settings_screen.dart';
@@ -121,6 +124,7 @@ final _authListenableProvider = Provider<_AuthNotifierListenable>((ref) {
     final userChanged = prevId != nextId;
     final signedOut = prev?.status == AuthStatus.authenticated &&
         next.status != AuthStatus.authenticated;
+    if (userChanged && prevId != null) unawaited(clearImageCaches());
     if (userChanged || signedOut) {
       ref.invalidate(feedNotifierProvider);
       ref.invalidate(groupsWithMembersProvider);
@@ -281,6 +285,16 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/settings/name',
         builder: (context, state) =>
             _constrained(const EditProfileNameScreen()),
+      ),
+      GoRoute(
+        parentNavigatorKey: _rootNavigatorKey,
+        path: '/settings/email',
+        builder: (context, state) => _constrained(const ChangeEmailScreen()),
+      ),
+      GoRoute(
+        parentNavigatorKey: _rootNavigatorKey,
+        path: '/settings/delete-account',
+        builder: (context, state) => _constrained(const DeleteAccountScreen()),
       ),
       GoRoute(
         parentNavigatorKey: _rootNavigatorKey,
@@ -506,6 +520,8 @@ class _AsideAppState extends ConsumerState<AsideApp>
         // idempotent, and this repairs the silent case where the server
         // deleted our device-token row while the app was not running.
         unawaited(ref.read(authProvider.notifier).reregisterPushToken());
+        unawaited(ref.read(authProvider.notifier).refillPrekeys());
+        unawaited(ref.read(authProvider.notifier).reconnectSocket());
       }
     } else if (state == AppLifecycleState.paused) {
       usage.pauseSession();

@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { mediaKey, testIdentity } from './helpers';
+import { deleteAccount, mediaKey, testIdentity } from './helpers';
 import http from 'http';
 import crypto from 'crypto';
 import { io as createSocket } from 'socket.io-client';
@@ -874,9 +874,7 @@ describe('Users', () => {
 
   test('DELETE /v1/users/me permanently deletes account', async () => {
     const { user, token } = await createTestUser();
-    const res = await request(app)
-      .delete('/v1/users/me')
-      .set('Authorization', `Bearer ${token}`);
+    const res = await deleteAccount(user.id, token);
     expect(res.status).toBe(200);
 
     const { rows } = await query('SELECT 1 FROM users WHERE id = $1', [user.id]);
@@ -4734,9 +4732,7 @@ describe('Conversations', () => {
     );
 
     // Delete creator's account.
-    const del = await request(app)
-      .delete('/v1/users/me')
-      .set('Authorization', `Bearer ${tokenA}`);
+    const del = await deleteAccount(userA.id, tokenA);
     expect(del.status).toBe(200);
 
     // created_by should now be userB (oldest joined — B was added first
@@ -4778,9 +4774,7 @@ describe('Conversations', () => {
       .send({ body: 'talking to myself' });
 
     // A deletes their account.
-    const del = await request(app)
-      .delete('/v1/users/me')
-      .set('Authorization', `Bearer ${tokenA}`);
+    const del = await deleteAccount(userA.id, tokenA);
     expect(del.status).toBe(200);
 
     // Group, memberships, and messages are all gone.
@@ -4806,9 +4800,7 @@ describe('Conversations', () => {
       .send({ member_ids: [userB.id], name: 'Member deletes' });
     const gid = group.body.conversation.id;
 
-    const del = await request(app)
-      .delete('/v1/users/me')
-      .set('Authorization', `Bearer ${tokenB}`);
+    const del = await deleteAccount(userB.id, tokenB);
     expect(del.status).toBe(200);
 
     // Group still exists, A still creator, B no longer a member.

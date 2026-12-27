@@ -5,19 +5,32 @@ import { getClient, query } from '../db/pool';
 import { OtpDeliveryError, sendOtpEmail, EmailOtpPurpose } from '../email';
 import { AppError } from '../middleware/errorHandler';
 
+// Each code allows five tries, and this caps them across codes. Enough for
+// any number of typos, but far too few to work through a million codes.
+export const MAX_WRONG_CODES_PER_DAY = 50;
+const hash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
+
 export function usesReviewCode(email: string, now = Date.now()): boolean {
   return config.nodeEnv === 'production' && !!config.devOtp
     && config.devOtpAllowedEmails.includes(email)
     && config.devOtpExpiresAt !== null && now < config.devOtpExpiresAt;
 }
 
-/** Both mobile and admin login share the same per-address code and cooldown. */
-export async function requestEmailOtp(email: string, purpose: EmailOtpPurpose = 'login'): Promise<void> {
+/**
+ * Mobile and admin login share one code and cooldown per address. Every other
+ * purpose has its own, so asking for a login code can't cancel or delay it.
+ */
+export async function requestEmailOtp(
+  email: string,
+  purpose: EmailOtpPurpose = 'login',
+  // Replaces the code email, so an address with an account looks no different.
+  sendInstead?: (email: string) => Promise<void>,
+): Promise<void> {
   const isDev = config.nodeEnv === 'development' || config.nodeEnv === 'test';
-  // Login only, never device changes.
+  // Login only.
   const skipDelivery = !!config.devOtp && (isDev || (purpose === 'login' && usesReviewCode(email)));
   const code = skipDelivery ? config.devOtp : crypto.randomInt(100000, 1000000).toString();
-  const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+  const codeHash = hash(code);
 
   const client = await getClient();
   let otpId: string;
@@ -29,12 +42,12 @@ export async function requestEmailOtp(email: string, purpose: EmailOtpPurpose = 
     const { rows: recent } = await client.query(
       `SELECT GREATEST(1, CEIL(EXTRACT(EPOCH FROM
          created_at + INTERVAL '30 seconds' - clock_timestamp())))::int AS retry_after_seconds
-       FROM email_otps WHERE email = $1
-       AND created_at > clock_timestamp() - INTERVAL '30 seconds'`, [email],
+       FROM email_otps WHERE email = $1 AND purpose = $2
+       AND created_at > clock_timestamp() - INTERVAL '30 seconds'`, [email, purpose],
     );
     if (recent.length) throw new AppError(429, 'Please wait before requesting another code',
       'rate_limited', 'otp_cooldown', recent[0].retry_after_seconds);
-    await client.query('DELETE FROM email_otps WHERE email = $1', [email]);
+    await client.query('DELETE FROM email_otps WHERE email = $1 AND purpose = $2', [email, purpose]);
     const { rows } = await client.query<{ id: string }>(
       `INSERT INTO email_otps (email, code_hash, expires_at, created_at, purpose)
        VALUES ($1, $2, clock_timestamp() + INTERVAL '10 minutes', clock_timestamp(), $3) RETURNING id`,
@@ -53,7 +66,8 @@ export async function requestEmailOtp(email: string, purpose: EmailOtpPurpose = 
 
   if (skipDelivery) return;
   try {
-    if (purpose === 'login') await sendOtpEmail(email, code);
+    if (sendInstead) await sendInstead(email);
+    else if (purpose === 'login') await sendOtpEmail(email, code);
     else await sendOtpEmail(email, code, purpose);
   } catch (error) {
     if (error instanceof OtpDeliveryError && error.definitelyRejected) {
@@ -95,9 +109,18 @@ export async function verifyEmailOtp<T>(
       throw new AppError(429, 'Too many attempts. Please request a new code.',
         'otp_attempt_limit', 'otp_attempt_limit');
     }
-    const submittedHash = crypto.createHash('sha256').update(code).digest('hex');
-    if (submittedHash !== otp.code_hash) {
+    const { rows: [recent] } = await client.query(
+      `SELECT count(*)::int AS wrong,
+              CEIL(EXTRACT(EPOCH FROM min(failed_at) + INTERVAL '24 hours' - now()))::int AS retry_after
+       FROM email_otp_failures WHERE email_hash = $1 AND failed_at > now() - INTERVAL '24 hours'`, [hash(email)]);
+    if (recent.wrong >= MAX_WRONG_CODES_PER_DAY) {
+      throw new AppError(429, 'Too many attempts. Please try again tomorrow.',
+        'otp_attempt_limit', 'otp_attempt_limit', Math.max(1, recent.retry_after));
+    }
+    if (hash(code) !== otp.code_hash) {
       await client.query('UPDATE email_otps SET attempts = attempts + 1 WHERE id = $1', [otp.id]);
+      await client.query("DELETE FROM email_otp_failures WHERE failed_at < now() - INTERVAL '24 hours'");
+      await client.query('INSERT INTO email_otp_failures (email_hash) VALUES ($1)', [hash(email)]);
       await client.query('COMMIT');
       inTransaction = false;
       throw new AppError(400, 'Invalid code', 'otp_incorrect', 'otp_invalid');

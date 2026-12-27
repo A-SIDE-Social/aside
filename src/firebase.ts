@@ -1,6 +1,7 @@
 import admin from 'firebase-admin';
 import { query } from './db/pool';
 import { getIO } from './socket';
+import { sessionIsLive } from './lib/session';
 
 // Initialize Firebase Admin — uses GOOGLE_APPLICATION_CREDENTIALS env var
 // or a service account JSON file path via FIREBASE_SERVICE_ACCOUNT_PATH
@@ -143,7 +144,7 @@ export async function getUserBadgeCount(userId: string): Promise<number> {
              ON cm.conversation_id = m.conversation_id
             AND cm.user_id = u.id
            WHERE m.sender_id != u.id
-             AND m.created_at > COALESCE(cm.last_read_at, '1970-01-01')
+             AND m.created_at > COALESCE(cm.last_read_at, cm.joined_at)
              AND m.envelope_type IS DISTINCT FROM 'signal_skdm'
            GROUP BY m.conversation_id
          ) sub
@@ -239,6 +240,13 @@ export async function sendPushWithBadge(
   }
 }
 
+// Tokens registered before logins were recorded have no session. They get one
+// the next time the app opens.
+const ACTIVE_TOKENS = `FROM device_tokens d
+  JOIN users u ON u.id = d.user_id AND u.deleted_at IS NULL
+  WHERE d.user_id = ANY($1)
+    AND (d.session_id IS NULL OR ${sessionIsLive('d.session_id', 'd.user_id')})`;
+
 /**
  * Get all FCM tokens for a list of user IDs (flat list, no
  * recipient attribution). Used by `sendPush` for non-content
@@ -247,7 +255,7 @@ export async function sendPushWithBadge(
 export async function getTokensForUsers(userIds: string[]): Promise<string[]> {
   if (userIds.length === 0) return [];
   const { rows } = await query(
-    'SELECT token FROM device_tokens WHERE user_id = ANY($1)',
+    `SELECT d.token ${ACTIVE_TOKENS}`,
     [userIds],
   );
   return rows.map((r: any) => r.token);
@@ -351,7 +359,7 @@ export async function getTokensByUser(
 ): Promise<Array<{ userId: string; tokens: string[] }>> {
   if (userIds.length === 0) return [];
   const { rows } = await query(
-    'SELECT user_id, token FROM device_tokens WHERE user_id = ANY($1)',
+    `SELECT d.user_id, d.token ${ACTIVE_TOKENS}`,
     [userIds],
   );
   const map = new Map<string, string[]>();
@@ -439,6 +447,7 @@ export async function getNewPostRecipientIds(
        FROM follows f1
        JOIN follows f2 ON f2.follower_id = f1.followee_id AND f2.followee_id = f1.follower_id
        JOIN posts p ON p.id = $2 AND p.user_id = $1
+       JOIN users u ON u.id = f1.followee_id AND u.deleted_at IS NULL
        WHERE f1.follower_id = $1
          AND (
            p.audience_type = 'all_connections'

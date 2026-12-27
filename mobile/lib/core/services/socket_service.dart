@@ -33,38 +33,45 @@ class SocketService {
 
   bool get isConnected => _socket?.connected ?? false;
 
-  /// Connect with the current auth token. Disconnects any existing
-  /// connection first so reconnecting with a new token (e.g. after
-  /// refresh) doesn't leak a zombie socket.
-  void connect(String authToken) {
+  /// Disconnects any existing connection first. [authToken] is asked again on
+  /// every reconnect, since access tokens only last a few minutes.
+  void connect(Future<String?> Function() authToken) {
     disconnect();
     final socket = io.io(
       _apiBaseUrl,
       io.OptionBuilder()
           .setTransports(['websocket'])
-          .setAuth({'token': authToken})
+          .setAuthFn((send) async {
+            String? token;
+            try {
+              token = await authToken();
+            } catch (_) {
+              // The server refuses the connection. The next resume tries again.
+            }
+            send({'token': token});
+          })
           .disableAutoConnect()
+          // Otherwise the library hands back the previous connection, still
+          // signed in as whoever opened it.
+          .enableForceNew()
           .enableReconnection()
-          .setReconnectionAttempts(10)
           .setReconnectionDelay(1000)
+          .setReconnectionDelayMax(30000)
           .build(),
     );
 
     socket.onConnect((_) {
       debugPrint('[socket] connected');
     });
-    socket.onDisconnect((reason) {
-      debugPrint('[socket] disconnected: $reason');
+    socket.onDisconnect((_) {
+      debugPrint('[socket] disconnected');
     });
-    socket.onConnectError((err) {
-      debugPrint('[socket] connect error: $err');
+    socket.onConnectError((_) {
+      debugPrint('[socket] connect error');
     });
     socket.on('new_message', (data) {
       if (data is Map) {
-        final map = Map<String, dynamic>.from(data);
-        debugPrint(
-            '[socket] new_message conv=${map['conversation_id']} id=${map['id']}');
-        _newMessageStream.add(map);
+        _newMessageStream.add(Map<String, dynamic>.from(data));
       }
     });
 

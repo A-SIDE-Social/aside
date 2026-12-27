@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -22,6 +23,8 @@ void main() {
   late MockSecureStorage mockStorage;
   late ProviderContainer container;
   late AuthNotifier notifier;
+
+  setUpAll(() => registerFallbackValue(() async => null as String?));
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -228,12 +231,35 @@ void main() {
       expect(notifier.state.status, AuthStatus.unauthenticated);
     });
 
+    test('removes the push token while the session can still do it', () async {
+      final push = MockPushNotificationService();
+      final socket = MockSocketService();
+      when(() => push.unregister()).thenAnswer((_) async {});
+      when(() => mockStorage.getRefreshToken()).thenAnswer((_) async => 'r');
+      when(() => mockApi.logout('r')).thenAnswer((_) async {});
+      when(() => mockStorage.clearAll()).thenAnswer((_) async {});
+      final signedIn = ProviderContainer(overrides: [
+        authProvider.overrideWith(() => AuthNotifier(
+            secureStorage: mockStorage,
+            apiService: mockApi,
+            onDeepLink: (_) {},
+            keyRegistrySync: MockKeyRegistrySync(),
+            socketService: socket,
+            pushService: push,
+            autoInitialize: false)),
+      ]);
+      addTearDown(signedIn.dispose);
+      await signedIn.read(authProvider.notifier).signOut();
+      verifyInOrder([() => push.unregister(), () => mockApi.logout('r')]);
+    });
+
     test('auth failure clears locally without protected cleanup', () async {
       final keySync = MockKeyRegistrySync();
       final push = MockPushNotificationService();
       final socket = MockSocketService();
       when(() => mockStorage.clearAll()).thenAnswer((_) async {});
       when(() => socket.disconnect()).thenReturn(null);
+      when(() => push.stop()).thenAnswer((_) async {});
 
       final authFailureContainer = ProviderContainer(
         overrides: [
@@ -262,6 +288,7 @@ void main() {
       verifyNever(() => mockApi.logout(any()));
       verifyNever(() => keySync.resetKeys());
       verifyNever(() => push.unregister());
+      verify(() => push.stop()).called(1);
     });
 
     test('coalesces concurrent auth-failure cleanup', () async {
@@ -279,6 +306,60 @@ void main() {
       await Future.wait([first, second]);
 
       verify(() => mockStorage.clearAll()).called(1);
+    });
+  });
+
+  group('live updates', () {
+    String tokenExpiring(Duration fromNow) {
+      final payload = jsonEncode({
+        'exp': DateTime.now().add(fromNow).millisecondsSinceEpoch ~/ 1000,
+      });
+      return 'h.${base64Url.encode(utf8.encode(payload)).replaceAll('=', '')}.s';
+    }
+
+    test('an expired or unreadable token needs renewing', () {
+      expect(accessTokenExpired(tokenExpiring(const Duration(minutes: 5))),
+          isFalse);
+      expect(accessTokenExpired(tokenExpiring(const Duration(seconds: 10))),
+          isTrue);
+      expect(accessTokenExpired('not a token'), isTrue);
+    });
+
+    test('coming back reconnects with a renewed token', () async {
+      final socket = MockSocketService();
+      final fresh = tokenExpiring(const Duration(minutes: 15));
+      var access = tokenExpiring(const Duration(minutes: -1));
+      var refresh = 'old';
+      when(() => socket.isConnected).thenReturn(false);
+      when(() => mockStorage.getAuthToken()).thenAnswer((_) async => access);
+      when(() => mockStorage.getRefreshToken())
+          .thenAnswer((_) async => refresh);
+      when(() => mockApi.refreshToken('old')).thenAnswer((_) async {
+        access = fresh;
+        refresh = 'new';
+        return {'access_token': access, 'refresh_token': refresh};
+      });
+      final signedIn = ProviderContainer(overrides: [
+        authProvider.overrideWith(() => AuthNotifier(
+            secureStorage: mockStorage,
+            apiService: mockApi,
+            onDeepLink: (_) {},
+            keyRegistrySync: MockKeyRegistrySync(),
+            socketService: socket,
+            autoInitialize: false)),
+      ]);
+      addTearDown(signedIn.dispose);
+      final auth = signedIn.read(authProvider.notifier);
+      await auth.reconnectSocket();
+      final supply = verify(() => socket.connect(captureAny())).captured.single
+          as Future<String?> Function();
+      expect(await supply(), fresh);
+      expect(await supply(), fresh);
+      verify(() => mockApi.refreshToken('old')).called(1);
+
+      when(() => socket.isConnected).thenReturn(true);
+      await auth.reconnectSocket();
+      verifyNever(() => socket.connect(any()));
     });
   });
 

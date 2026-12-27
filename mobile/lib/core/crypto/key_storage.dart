@@ -3,6 +3,7 @@
 // with an `e2ee:` prefix so sign-out can wipe them without touching
 // other secure-storage entries the app uses.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -10,14 +11,18 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../../src/rust/api/identity.dart';
 import '../../src/rust/api/prekeys.dart';
+import '../../models/models.dart';
 
 /// Per-peer identity pinning record. Null timestamps indicate the
 /// user has never seen an identity change for this peer (first-
 /// session TOFU) or has already acknowledged the last change.
 class PeerIdentityInfo {
-  /// The peer's identity public key (33-byte libsignal encoding)
-  /// as of the most recent session setup.
+  /// The identity public key we trust for this peer (33 bytes).
   final Uint8List identityPublic;
+
+  /// A different key this peer now uses, waiting for the person to accept it.
+  /// Until then nothing is sent to it or read from it.
+  final Uint8List? pendingPublic;
 
   /// When the stored identity changed — null if it hasn't.
   final DateTime? changedAt;
@@ -29,6 +34,7 @@ class PeerIdentityInfo {
 
   const PeerIdentityInfo({
     required this.identityPublic,
+    this.pendingPublic,
     this.changedAt,
     this.dismissedAt,
   });
@@ -38,6 +44,14 @@ class PeerIdentityInfo {
       changedAt != null &&
       (dismissedAt == null || changedAt!.isAfter(dismissedAt!));
 
+  bool get needsConfirmation => pendingPublic != null;
+
+  PeerIdentityInfo withPending(Uint8List? pending) => PeerIdentityInfo(
+      identityPublic: identityPublic,
+      pendingPublic: pending,
+      changedAt: changedAt,
+      dismissedAt: dismissedAt);
+
   PeerIdentityInfo copyWith({
     Uint8List? identityPublic,
     DateTime? changedAt,
@@ -45,10 +59,78 @@ class PeerIdentityInfo {
   }) {
     return PeerIdentityInfo(
       identityPublic: identityPublic ?? this.identityPublic,
+      pendingPublic: pendingPublic,
       changedAt: changedAt ?? this.changedAt,
       dismissedAt: dismissedAt ?? this.dismissedAt,
     );
   }
+}
+
+/// Our group key for one membership epoch, and who has been sent it.
+/// Keeping the original distribution message lets a member who couldn't be
+/// reached earlier still get the same key later.
+class GroupKeyDelivery {
+  final int epoch;
+  final Uint8List distribution;
+  final Set<String> delivered;
+
+  const GroupKeyDelivery({
+    required this.epoch,
+    required this.distribution,
+    this.delivered = const {},
+  });
+
+  GroupKeyDelivery withDelivered(String userId) => GroupKeyDelivery(
+      epoch: epoch,
+      distribution: distribution,
+      delivered: {...delivered, userId});
+
+  Map<String, dynamic> toJson() => {
+        'epoch': epoch,
+        'distribution': _encodeBytes(distribution),
+        'delivered': delivered.toList()..sort(),
+      };
+
+  factory GroupKeyDelivery.fromJson(Map<String, dynamic> json) =>
+      GroupKeyDelivery(
+        epoch: json['epoch'] as int,
+        distribution: _decodeBytes(json['distribution'] as String),
+        delivered: {...(json['delivered'] as List).cast<String>()},
+      );
+}
+
+/// Everything one message changes. Saved together: either all of it is kept
+/// or none of it, even if the app is killed partway.
+class CryptoUpdate {
+  final String? peerUserId;
+  final Uint8List? session;
+  final bool dropSession;
+  final PeerIdentityInfo? identity;
+  final int? usedOneTimePreKey;
+  final int? usedKyberPreKey;
+  final ({
+    String conversationId,
+    String senderUserId,
+    Uint8List record
+  })? senderKey;
+  final ({
+    String conversationId,
+    String ownUserId,
+    GroupKeyDelivery value
+  })? delivery;
+  final ({String id, String text})? plaintext;
+
+  const CryptoUpdate({
+    this.peerUserId,
+    this.session,
+    this.dropSession = false,
+    this.identity,
+    this.usedOneTimePreKey,
+    this.usedKyberPreKey,
+    this.senderKey,
+    this.delivery,
+    this.plaintext,
+  });
 }
 
 /// Storage key prefix for all E2EE material. Used as a filter when
@@ -79,6 +161,9 @@ const _senderKeyPrefix = '${_prefix}senderkey:';
 // Kept separate from the record itself so we don't re-serialize
 // libsignal's ~KB sender-key blob just to annotate an integer.
 const _senderKeyEpochPrefix = '${_prefix}senderkey_epoch:';
+const _groupDeliveryPrefix = '${_prefix}senderkey_delivery:';
+const _waitingGroupKeyPrefix = '${_prefix}waiting_skdm:';
+const _journal = '${_prefix}journal';
 
 /// Serializes a [Uint8List] for storage. Base64 is compact enough and
 /// lets us keep the whole value type JSON-friendly so [jsonEncode] /
@@ -90,6 +175,22 @@ Uint8List _decodeBytes(String s) => base64.decode(s);
 /// Abstract interface so tests can substitute an in-memory store.
 /// Production wires [SecureKeyStorage]; unit tests can swap a fake.
 abstract class KeyStorage {
+  /// Saves every part of [update], or none of it.
+  Future<void> apply(CryptoUpdate update);
+
+  /// Finishes an [apply] that was interrupted. Call before reading state that
+  /// depends on it. Does nothing when there is nothing to finish.
+  Future<void> recover();
+
+  Future<GroupKeyDelivery?> loadGroupKeyDelivery(
+      String conversationId, String ownUserId);
+
+  // Group keys that arrived but couldn't be used yet. Kept here because the
+  // server only returns them on the page of messages they were sent with.
+  Future<void> saveWaitingGroupKey(Message message);
+  Future<List<Message>> loadWaitingGroupKeys(String conversationId);
+  Future<void> deleteWaitingGroupKey(Message message);
+
   Future<int> reserveOneTimePreKeyIds(int count, {int minimumLastId = 0});
   Future<int> reserveKyberPreKeyIds(int count, {int minimumLastId = 0});
   Future<PrekeyRecoveryState?> loadPrekeyRecovery();
@@ -204,6 +305,152 @@ class PrekeyRecoveryState {
 class SecureKeyStorage implements KeyStorage {
   final FlutterSecureStorage _storage;
   static Future<void> _counterWrites = Future.value();
+
+  // Updates run one at a time, so an unfinished journal can never be replayed
+  // over something newer.
+  Future<void> _updates = Future.value();
+  bool _mayHaveJournal = true;
+
+  Future<void> _inOrder(Future<void> Function() action) {
+    final operation = _updates.then((_) => action());
+    _updates = operation.catchError((Object _) {});
+    return operation;
+  }
+
+  Future<void> _finishJournal() async {
+    if (!_mayHaveJournal) return;
+    final raw = await _storage.read(key: _journal);
+    if (raw != null) {
+      await _write((jsonDecode(raw) as Map).cast<String, String?>());
+      await _storage.delete(key: _journal);
+    }
+    _mayHaveJournal = false;
+  }
+
+  Future<void> _write(Map<String, String?> values) async {
+    for (final MapEntry(:key, :value) in values.entries) {
+      if (value == null) {
+        await _storage.delete(key: key);
+      } else {
+        await _storage.write(key: key, value: value);
+      }
+    }
+  }
+
+  @override
+  Future<void> recover() => _inOrder(_finishJournal);
+
+  @override
+  Future<void> apply(CryptoUpdate update) async {
+    final usedOneTime = update.usedOneTimePreKey;
+    final usedKyber = update.usedKyberPreKey;
+    if (usedOneTime != null) await _rememberKeyId(_otpkLastId, usedOneTime);
+    if (usedKyber != null) await _rememberKeyId(_kpkLastId, usedKyber);
+    final session = update.session;
+    final identity = update.identity;
+    final senderKey = update.senderKey;
+    final delivery = update.delivery;
+    final plaintext = update.plaintext;
+    final values = <String, String?>{
+      if (identity != null)
+        '$_peerIdentityPrefix${update.peerUserId}': _encodeIdentity(identity),
+      if (session != null)
+        '$_sessionPrefix${update.peerUserId}': _encodeBytes(session)
+      else if (update.dropSession)
+        '$_sessionPrefix${update.peerUserId}': null,
+      if (senderKey != null)
+        _senderKeyStorageKey(senderKey.conversationId, senderKey.senderUserId):
+            _encodeBytes(senderKey.record),
+      if (delivery != null) ...{
+        _groupDeliveryKey(delivery.conversationId, delivery.ownUserId):
+            jsonEncode(delivery.value.toJson()),
+        _senderKeyEpochStorageKey(delivery.conversationId, delivery.ownUserId):
+            delivery.value.epoch.toString(),
+      },
+      if (plaintext != null) '$_plaintextPrefix${plaintext.id}': plaintext.text,
+      if (usedOneTime != null) '$_otpkPrefix$usedOneTime': null,
+      if (usedKyber != null) '$_kpkPrefix$usedKyber': null,
+    };
+    await _inOrder(() async {
+      await _finishJournal();
+      if (values.length > 1) {
+        _mayHaveJournal = true;
+        await _storage.write(key: _journal, value: jsonEncode(values));
+      }
+      await _write(values);
+      if (values.length > 1) {
+        await _storage.delete(key: _journal);
+        _mayHaveJournal = false;
+      }
+    });
+  }
+
+  String _groupDeliveryKey(String conversationId, String ownUserId) =>
+      '$_groupDeliveryPrefix$conversationId:$ownUserId';
+
+  @override
+  Future<GroupKeyDelivery?> loadGroupKeyDelivery(
+      String conversationId, String ownUserId) async {
+    final raw =
+        await _storage.read(key: _groupDeliveryKey(conversationId, ownUserId));
+    if (raw == null) return null;
+    return GroupKeyDelivery.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+  }
+
+  String _waitingKey(Message message) =>
+      '$_waitingGroupKeyPrefix${message.conversationId}:${message.id}';
+
+  /// Read once, then kept up to date. Finding them means reading everything
+  /// in secure storage, which is too slow to do for every message.
+  Future<Map<String, Message>>? _waitingGroupKeys;
+
+  Future<Map<String, Message>> _loadWaiting() async {
+    final waiting = <String, Message>{};
+    for (final MapEntry(:key, :value) in (await _storage.readAll()).entries) {
+      if (!key.startsWith(_waitingGroupKeyPrefix)) continue;
+      try {
+        waiting[key] =
+            Message.fromJson(jsonDecode(value) as Map<String, dynamic>);
+      } catch (_) {
+        await _storage.delete(key: key);
+      }
+    }
+    return waiting;
+  }
+
+  Future<Map<String, Message>> _waiting() async {
+    final loading = _waitingGroupKeys ??= _loadWaiting();
+    try {
+      return await loading;
+    } catch (_) {
+      if (identical(_waitingGroupKeys, loading)) _waitingGroupKeys = null;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> saveWaitingGroupKey(Message message) async {
+    final waiting = await _waiting();
+    final key = _waitingKey(message);
+    if (waiting.containsKey(key)) return;
+    await _storage.write(key: key, value: jsonEncode(message.toJson()));
+    waiting[key] = message;
+  }
+
+  @override
+  Future<void> deleteWaitingGroupKey(Message message) async {
+    final waiting = await _waiting();
+    final key = _waitingKey(message);
+    if (!waiting.containsKey(key)) return;
+    await _storage.delete(key: key);
+    waiting.remove(key);
+  }
+
+  @override
+  Future<List<Message>> loadWaitingGroupKeys(String conversationId) async => [
+        for (final message in (await _waiting()).values)
+          if (message.conversationId == conversationId) message,
+      ];
 
   Future<int> _reserveIds(String counter, String prefix, int count, int floor) {
     if (count < 1 || count > 200 || floor < 0 || floor > 2147483647) {
@@ -482,18 +729,21 @@ class SecureKeyStorage implements KeyStorage {
     String peerUserId,
     PeerIdentityInfo info,
   ) async {
-    final json = jsonEncode({
-      'identity_public': _encodeBytes(info.identityPublic),
-      if (info.changedAt != null)
-        'changed_at': info.changedAt!.toIso8601String(),
-      if (info.dismissedAt != null)
-        'dismissed_at': info.dismissedAt!.toIso8601String(),
-    });
     await _storage.write(
       key: '$_peerIdentityPrefix$peerUserId',
-      value: json,
+      value: _encodeIdentity(info),
     );
   }
+
+  String _encodeIdentity(PeerIdentityInfo info) => jsonEncode({
+        'identity_public': _encodeBytes(info.identityPublic),
+        if (info.pendingPublic != null)
+          'pending_public': _encodeBytes(info.pendingPublic!),
+        if (info.changedAt != null)
+          'changed_at': info.changedAt!.toIso8601String(),
+        if (info.dismissedAt != null)
+          'dismissed_at': info.dismissedAt!.toIso8601String(),
+      });
 
   @override
   Future<PeerIdentityInfo?> loadPeerIdentityInfo(String peerUserId) async {
@@ -502,6 +752,9 @@ class SecureKeyStorage implements KeyStorage {
     final m = jsonDecode(raw) as Map<String, dynamic>;
     return PeerIdentityInfo(
       identityPublic: _decodeBytes(m['identity_public'] as String),
+      pendingPublic: m['pending_public'] == null
+          ? null
+          : _decodeBytes(m['pending_public'] as String),
       changedAt: m['changed_at'] != null
           ? DateTime.parse(m['changed_at'] as String)
           : null,
@@ -611,12 +864,16 @@ class SecureKeyStorage implements KeyStorage {
   }
 
   @override
-  Future<void> wipe() async {
-    final all = await _storage.readAll();
-    for (final k in all.keys) {
-      if (k.startsWith(_prefix)) {
-        await _storage.delete(key: k);
-      }
-    }
-  }
+  Future<void> wipe() => _inOrder(() async {
+        // First, so an interrupted wipe can't bring anything back.
+        _waitingGroupKeys = null;
+        await _storage.delete(key: _journal);
+        final all = await _storage.readAll();
+        for (final k in all.keys) {
+          if (k.startsWith(_prefix)) {
+            await _storage.delete(key: k);
+          }
+        }
+        _mayHaveJournal = false;
+      });
 }

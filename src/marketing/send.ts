@@ -116,14 +116,14 @@ export async function sendBroadcast(opts: {
       });
       if (error) {
         const msg = errorMessage(error);
-        console.error(`[broadcast ${broadcastId}] FAIL ${r.email}: ${msg}`);
+        console.error(`[broadcast ${broadcastId}] FAIL ${r.id}: ${msg}`);
         failures.push({ email: r.email, error: msg });
       } else {
         sendCount++;
       }
     } catch (e) {
       const msg = errorMessage(e);
-      console.error(`[broadcast ${broadcastId}] THROW ${r.email}: ${msg}`);
+      console.error(`[broadcast ${broadcastId}] THROW ${r.id}: ${msg}`);
       failures.push({ email: r.email, error: msg });
     }
     // Pace requests. Skip the gap after the last one.

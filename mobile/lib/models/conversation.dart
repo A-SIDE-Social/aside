@@ -27,10 +27,8 @@ class Conversation {
   final String? createdBy;
   final List<User>? members;
 
-  // Phase 1d E2EE: locked at creation time. `true` means every
-  // message in this conversation is sent as a libsignal ciphertext
-  // envelope; the server rejects plaintext body/media_url posts.
-  final bool isE2ee;
+  /// When the last message before encryption was sent. Null if there are none.
+  final DateTime? lastUnencryptedAt;
   final int epoch; // group rekey generation, unused for 1:1
 
   Conversation({
@@ -46,7 +44,7 @@ class Conversation {
     this.name,
     this.createdBy,
     this.members,
-    this.isE2ee = false,
+    this.lastUnencryptedAt,
     this.epoch = 0,
   });
 
@@ -84,7 +82,9 @@ class Conversation {
               .map((m) => User.fromJson(m as Map<String, dynamic>))
               .toList()
           : null,
-      isE2ee: json['is_e2ee'] as bool? ?? false,
+      lastUnencryptedAt: json['last_unencrypted_at'] != null
+          ? DateTime.parse(json['last_unencrypted_at'] as String)
+          : null,
       epoch: json['epoch'] as int? ?? 0,
     );
   }
@@ -103,7 +103,7 @@ class Conversation {
       'name': name,
       'created_by': createdBy,
       'members': members?.map((m) => m.toJson()).toList(),
-      'is_e2ee': isE2ee,
+      'last_unencrypted_at': lastUnencryptedAt?.toIso8601String(),
       'epoch': epoch,
     };
   }
@@ -148,8 +148,8 @@ class Message {
   final String senderDisplayName;
   final String? senderAvatarUrl;
 
-  // Phase 1d/1e E2EE envelope. Non-null only for messages sent on
-  // conversations where `is_e2ee = true`. The UI decrypts
+  // Phase 1d/1e E2EE envelope. Null only for messages from before
+  // encryption. The UI decrypts
   // [ciphertextBase64] into a synthesized [body] via SignalClient
   // before display; legacy plaintext messages keep [body] populated
   // on the wire.

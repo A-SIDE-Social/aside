@@ -137,23 +137,37 @@ class ApiClient {
     this.dio.interceptors.add(_auth);
   }
 
-  /// Attach current-session proof only to registry operations that need it.
+  /// Attach current-session proof only to the operations that need it.
   /// Never log the body. A concurrent rotation may be retried once with the
   /// newly saved credential, but never across an account change.
   Future<Response<dynamic>> postForKeySession(
-      String path, Map<String, dynamic> body,
+          String path, Map<String, dynamic> body,
+          {bool signingOut = false}) =>
+      sendForKeySession('POST', path, body, signingOut: signingOut);
+
+  Future<Response<dynamic>> sendForKeySession(
+      String method, String path, Map<String, dynamic> body,
       {bool signingOut = false}) async {
-    const paths = {
+    final paths = {
+      if (method == 'DELETE') ApiEndpoints.me,
+      ApiEndpoints.accountDeletionCode,
+      ApiEndpoints.endOtherSessions,
       ApiEndpoints.deviceKeysUpload,
       ApiEndpoints.deviceKeysReplenish,
       ApiEndpoints.deviceKeysRotateSigned,
       ApiEndpoints.deviceKeysRevoke,
+      ApiEndpoints.deviceKeysChallenge,
+      ApiEndpoints.deviceKeysClaim,
+      ApiEndpoints.emailChangeStart,
+      ApiEndpoints.emailChangeVerify,
+      ApiEndpoints.emailChangeNew,
+      ApiEndpoints.emailChangeConfirm,
       '/v1/devices/keys/recovery/request',
       '/v1/devices/keys/recovery/confirm',
     };
     if (!paths.contains(path)) {
       throw ArgumentError(
-          'Session proof is restricted to key registry operations');
+          'Session proof is restricted to key and account operations');
     }
     final owner = await _secureStorage.getUserId();
     if (body['owner_user_id'] != null && body['owner_user_id'] != owner) {
@@ -168,13 +182,13 @@ class ApiClient {
         throw StateError('The signed-in account changed');
       }
       try {
-        return await dio.post(path,
+        return await dio.request(path,
             data: {
               ...body,
               if (owner != null) 'owner_user_id': owner,
               if (credential != null) 'refresh_token': credential
             },
-            options: Options(extra: {
+            options: Options(method: method, extra: {
               'sensitiveMedia': true,
               if (signingOut) skipAuthRecoveryExtra: true,
             }));

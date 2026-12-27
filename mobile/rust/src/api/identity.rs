@@ -45,6 +45,26 @@ pub fn identity_public_from_serialized(serialized: Vec<u8>) -> anyhow::Result<Ve
     Ok(kp.identity_key().serialize().to_vec())
 }
 
+/// Signs a server challenge to show this device holds the identity key. The
+/// text is built here so the key never signs something the server chose.
+#[flutter_rust_bridge::frb(sync)]
+pub fn sign_device_claim(
+    identity_serialized: Vec<u8>,
+    user_id: String,
+    registration_id: String,
+    challenge: String,
+) -> anyhow::Result<Vec<u8>> {
+    let kp = IdentityKeyPair::try_from(identity_serialized.as_slice())
+        .map_err(|e| anyhow::anyhow!("failed to deserialize identity keypair: {e}"))?;
+    let message = ["aside-device-claim-v1", &user_id, &registration_id, &challenge].join("\n");
+    let mut csprng = rand::rng();
+    let signature = kp
+        .private_key()
+        .calculate_signature(message.as_bytes(), &mut csprng)
+        .map_err(|e| anyhow::anyhow!("sign claim: {e}"))?;
+    Ok(signature.to_vec())
+}
+
 /// A version sentinel the Dart smoke test can read to confirm it's
 /// actually talking to our Rust lib.
 #[flutter_rust_bridge::frb(sync)]

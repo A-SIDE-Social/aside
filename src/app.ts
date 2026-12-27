@@ -15,23 +15,19 @@ import { measureHttp } from './performance';
 export const app = express();
 
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
 app.use(measureHttp);
 app.use(cors({ origin: corsOrigin, credentials: true }));
 // Cookie parser used only by /admin (the API auth uses Bearer
 // headers). Mounted globally so the admin router can read signed
 // cookies without further setup.
 app.use(cookieParser(config.cookieSecret));
-// JSON limit raised to 5 MB so the contact-sync endpoint can
-// accept users with normal-sized address books. Default Express
-// limit is 100 KB, which holds ~1,400 SHA-256 hashes — anyone
-// with more contacts than that hits PayloadTooLargeError on
-// POST /v1/contacts/sync. The route caps internally at 5,000
-// hashes (~350 KB), so 5 MB is generous headroom.
-app.use(express.json({ limit: '5mb' }));
-app.use(express.raw({ type: ['image/*', 'video/*'], limit: '50mb' }));
-if (config.nodeEnv !== 'test') {
-  app.use(standardLimit);
-}
+app.use(standardLimit);
+// Contacts and encryption keys can be larger. Their routes read the body
+// themselves, after sign-in is checked.
+const json = express.json({ limit: '100kb' });
+app.use((req, res, next) =>
+  /^\/v1\/(contacts|devices)\//i.test(req.path) ? next() : json(req, res, next));
 
 serveOpenApiDocs(app);
 app.use('/v1', router);

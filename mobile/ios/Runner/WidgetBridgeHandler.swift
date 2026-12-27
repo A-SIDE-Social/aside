@@ -8,6 +8,8 @@ class WidgetBridgeHandler: NSObject, FlutterPlugin {
         let channel = FlutterMethodChannel(name: "com.lab1908.instadamn/app_group", binaryMessenger: registrar.messenger())
         let instance = WidgetBridgeHandler()
         registrar.addMethodCallDelegate(instance, channel: channel)
+        // Versions before 1.9 kept the token in this file.
+        if let store { try? FileManager.default.removeItem(at: store.container.appendingPathComponent("auth_token.txt")) }
     }
 
     private static let appGroupId = "group.com.lab1908.instadamn"
@@ -16,8 +18,7 @@ class WidgetBridgeHandler: NSObject, FlutterPlugin {
         switch call.method {
         case "setToken":
             if let token = call.arguments as? String {
-                Self.writeToContainer(key: "auth_token", value: token)
-                result(true)
+                result(SharedLogin.save(token))
             } else {
                 result(FlutterError(code: "INVALID_ARGS", message: "token required", details: nil))
             }
@@ -47,7 +48,7 @@ class WidgetBridgeHandler: NSObject, FlutterPlugin {
             result(Self.readFromContainer(key: "user_id"))
 
         case "clearToken":
-            Self.writeToContainer(key: "auth_token", value: "")
+            SharedLogin.clear()
             Self.writeToContainer(key: "user_id", value: "")
             if let store = Self.store {
                 try? FileManager.default.removeItem(at: store.container.appendingPathComponent("widget_session.json"))

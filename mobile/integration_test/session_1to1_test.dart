@@ -36,6 +36,9 @@ PeerKeyBundle _peerBundleFrom(PublicKeyBundle bundle) {
   );
 }
 
+Future<String> _identityOf(SignalClient client) async =>
+    base64.encode((await client.currentPublicBundle())!.identityPublic);
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
@@ -75,6 +78,7 @@ void main() {
       'alice-id',
       encrypted.messageType,
       encrypted.ciphertext,
+      fetchIdentity: () => _identityOf(alice),
     );
     expect(await bob.hasSessionWith('alice-id'), isTrue);
     expect(utf8.decode(decrypted), 'hello bob!');
@@ -107,6 +111,7 @@ void main() {
       'alice-id',
       m1.messageType,
       m1.ciphertext,
+      fetchIdentity: () => _identityOf(alice),
     );
     expect(utf8.decode(m1Recv), 'first message');
 
@@ -121,6 +126,7 @@ void main() {
       'alice-id',
       m2.messageType,
       m2.ciphertext,
+      fetchIdentity: () => _identityOf(alice),
     );
     expect(utf8.decode(m2Recv), 'second message');
 
@@ -134,6 +140,7 @@ void main() {
       'bob-id',
       m3.messageType,
       m3.ciphertext,
+      fetchIdentity: () => _identityOf(bob),
     );
     expect(utf8.decode(m3Recv), 'hi alice');
   });
@@ -187,6 +194,7 @@ void main() {
       'alice-id',
       encrypted.messageType,
       encrypted.ciphertext,
+      fetchIdentity: () => _identityOf(alice),
     );
     expect(utf8.decode(decrypted), 'no otpk but still works');
     expect(await bobStorage.loadKyberPreKey(1), isNull);
