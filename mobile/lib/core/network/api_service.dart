@@ -888,6 +888,15 @@ class ApiService {
     return Map<String, dynamic>.from(response.data as Map);
   }
 
+  /// Asks everyone in our groups to send new keys. Returns when it was done,
+  /// by the server's clock.
+  Future<DateTime> refreshGroupKeys({required String ownerUserId}) async {
+    final response = await _dio.post(ApiEndpoints.deviceKeysGroupRefresh,
+        data: {'owner_user_id': ownerUserId},
+        options: Options(extra: {'sensitiveMedia': true}));
+    return DateTime.parse((response.data as Map)['refreshed_at'] as String);
+  }
+
   /// Starts proving that this device holds the registered identity key.
   Future<({String challenge, String registrationId})> requestDeviceClaim(
       {required String ownerUserId, required String identityKey}) async {

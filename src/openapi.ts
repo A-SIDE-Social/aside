@@ -1859,6 +1859,20 @@ export const openApiSpec = {
         },
       },
     },
+    '/devices/keys/group-refresh': {
+      post: {
+        tags: ['E2EE'],
+        summary: 'Ask everyone in your groups to send new group keys',
+        description: 'Raises the epoch of each encrypted group you are in. Group messages created after the returned time use keys created after it.',
+        security: [{ BearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' as const, required: ['owner_user_id'], properties: { owner_user_id: { type: 'string', format: 'uuid' } } } } } },
+        responses: {
+          '200': { description: 'OK', content: { 'application/json': { schema: { type: 'object' as const, properties: { refreshed_at: { type: 'string', format: 'date-time' } } } } } },
+          '403': { description: 'The keys belong to a different account' },
+          '429': { description: 'Asked too often' },
+        },
+      },
+    },
     '/devices/keys/challenge': {
       post: {
         tags: ['E2EE'],

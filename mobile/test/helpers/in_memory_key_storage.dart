@@ -13,6 +13,10 @@ class InMemoryKeyStorage implements KeyStorage {
   final Map<String, GroupKeyDelivery> _deliveries = {};
   final Map<String, Message> _waiting = {};
 
+  /// Leaves a session with no record of whose it is, as older versions could.
+  void forgetTrustedKey(String peerUserId) =>
+      _peerIdentities.remove(peerUserId);
+
   @override
   Future<void> recover() async {}
 
@@ -33,8 +37,8 @@ class InMemoryKeyStorage implements KeyStorage {
     _kpks.remove(update.usedKyberPreKey);
     final sender = update.senderKey;
     if (sender != null) {
-      _senderKeys[_sk(sender.conversationId, sender.senderUserId)] =
-          sender.record;
+      final keys = update.afterRefresh ? _refreshedSenderKeys : _senderKeys;
+      keys[_sk(sender.conversationId, sender.senderUserId)] = sender.record;
     }
     final delivery = update.delivery;
     if (delivery != null) {
@@ -224,9 +228,23 @@ class InMemoryKeyStorage implements KeyStorage {
   @override
   Future<Uint8List?> loadSenderKey(
     String conversationId,
-    String senderUserId,
-  ) async =>
-      _senderKeys[_sk(conversationId, senderUserId)];
+    String senderUserId, {
+    bool afterRefresh = false,
+  }) async =>
+      (afterRefresh
+          ? _refreshedSenderKeys
+          : _senderKeys)[_sk(conversationId, senderUserId)];
+
+  final Map<String, Uint8List> _refreshedSenderKeys = {};
+  DateTime? _groupKeysRefreshedAt;
+
+  @override
+  Future<DateTime?> loadGroupKeysRefreshedAt() async => _groupKeysRefreshedAt;
+
+  @override
+  Future<void> saveGroupKeysRefreshedAt(DateTime time) async {
+    _groupKeysRefreshedAt = time;
+  }
 
   @override
   Future<void> deleteSenderKey(
@@ -284,6 +302,8 @@ class InMemoryKeyStorage implements KeyStorage {
     _plaintexts.clear();
     _peerIdentities.clear();
     _senderKeys.clear();
+    _refreshedSenderKeys.clear();
+    _groupKeysRefreshedAt = null;
     _senderKeyEpochs.clear();
   }
 }
