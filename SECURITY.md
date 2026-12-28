@@ -59,7 +59,9 @@ Include:
 
 ## Bug bounty
 
-A/SIDE is an early-stage project with limited funding and revenue.
+A/SIDE still has no funding and virtually zero revenue.
+We can’t offer payouts right now.
+
 We decide whether to offer a reward and how much to pay on a
 case-by-case basis. Even confirmed findings may receive no payment.
 The amounts below are maximums.
