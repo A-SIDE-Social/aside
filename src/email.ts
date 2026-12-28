@@ -74,6 +74,21 @@ export async function sendOtpEmail(email: string, code: string, purpose: EmailOt
   ]);
 }
 
+/** A login code for an address that has had too many wrong ones. */
+export async function sendLockedLoginEmail(email: string, code: string, link: string): Promise<void> {
+  await deliver(email, `${code} is your login code`, [
+    `Your login code is: ${code}`,
+    '',
+    'There have been too many wrong codes for this email today, so you need to open this link before the code will work:',
+    '',
+    link,
+    '',
+    'The code expires in 10 minutes. If it runs out, open the link first and then request another code.',
+    '',
+    'If you didn\'t request this, don\'t open the link. You can safely ignore this email.',
+  ]);
+}
+
 /** Sent instead of a code when the new address already has an account. */
 export async function sendAddressInUseEmail(email: string): Promise<void> {
   await deliver(email, 'This email already has an A/SIDE account', [

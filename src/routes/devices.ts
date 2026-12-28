@@ -299,7 +299,7 @@ router.post('/keys/recovery/confirm', authLimit, asyncHandler(async (req: any, r
     // Other group senders must redistribute fresh sender keys to this device.
     // Do this once per committed transfer, never on an idempotent retry.
     await bumpGroupEpochs(client, userId);
-  }, 'messaging-device-change'); } catch (error) {
+  }, { purpose: 'messaging-device-change', userId }); } catch (error) {
     // Concurrent retries can both inspect before the winner consumes the code.
     // Recheck only after a code rejection, never repeat writes or issue a code.
     if (!(error instanceof AppError) || error.code !== 'otp_invalid') throw error;

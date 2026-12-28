@@ -73,7 +73,7 @@ router.post('/verify', authLimit, asyncHandler(async (req: any, res: any) => {
   const code = readCode(req.body?.code);
   const sessionId = await requireSession(userId, req.body.refresh_token);
   const email = await currentEmail(userId);
-  await verifyEmailOtp(email, code, async () => {}, 'email-change-current');
+  await verifyEmailOtp(email, code, async () => {}, { purpose: 'email-change-current', userId });
   const ticket = jwt.sign({ userId, sessionId, emailHash: digest(email) }, ticketKey(),
     { algorithm: 'HS256', audience: AUDIENCE, expiresIn: '20m' });
   res.set('Cache-Control', 'private, no-store').json({ ticket });
@@ -121,7 +121,7 @@ router.post('/confirm', authLimit, asyncHandler(async (req: any, res: any) => {
       if ((error as { code?: string }).code === '23505') throw unavailable();
       throw error;
     }
-  }, 'email-change-new');
+  }, { purpose: 'email-change-new', userId });
 
   void sendEmailChangedNotice(previous).catch(() => { console.warn('[Email] Email change notice failed'); });
   res.json({ email: newEmail });

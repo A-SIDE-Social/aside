@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import request from 'supertest';
 import { app, createMutualFollow, createTestUser, query, setupTestServer } from './helpers';
 import { MAX_NEW_CONTACTS_PER_MONTH } from '../src/routes/contacts';
-import { MAX_WRONG_CODES_PER_DAY, requestEmailOtp, verifyEmailOtp } from '../src/services/emailOtp';
+import { AccountAction, MAX_WRONG_CODES_PER_DAY, requestEmailOtp, verifyEmailOtp } from '../src/services/emailOtp';
 import { config } from '../src/config';
 import { getPresignedPrivateUploadUrl, getPresignedUploadUrl, resolveStorageUrl } from '../src/storage';
 
@@ -122,7 +122,39 @@ describe('email codes', () => {
     const email = 'owner@example.test';
     await store(email, 'account-deletion');
     await requestEmailOtp(email);
-    await expect(verifyEmailOtp(email, '123456', done, 'account-deletion')).resolves.toBeUndefined();
+    await expect(verifyEmailOtp(email, '123456', done, { purpose: 'account-deletion', userId: crypto.randomUUID() }))
+      .resolves.toBeUndefined();
+  });
+
+  const purposes: AccountAction['purpose'][] = [
+    'messaging-device-change', 'email-change-current', 'email-change-new', 'account-deletion'];
+
+  test.each(purposes)('sign-in attempts do not use up the limit for %s', async (purpose) => {
+    const email = `${purpose}@example.test`;
+    const action = { purpose, userId: crypto.randomUUID() };
+    await query('INSERT INTO email_otp_failures (email_hash) SELECT $1 FROM generate_series(1, $2)',
+      [sha(email), MAX_WRONG_CODES_PER_DAY]);
+    await store(email, purpose);
+    await expect(verifyEmailOtp(email, '123456', done, action)).resolves.toBeUndefined();
+  });
+
+  test('confirming something is still limited, for that account and purpose only', async () => {
+    const email = 'limited@example.test';
+    const action: AccountAction = { purpose: 'account-deletion', userId: crypto.randomUUID() };
+    for (let i = 0; i < MAX_WRONG_CODES_PER_DAY / 5; i++) {
+      await query('DELETE FROM email_otps WHERE email = $1', [email]);
+      await store(email, action.purpose);
+      for (let n = 0; n < 5; n++) {
+        await expect(verifyEmailOtp(email, '000000', done, action)).rejects.toMatchObject({ statusCode: 400 });
+      }
+    }
+    await query('DELETE FROM email_otps WHERE email = $1', [email]);
+    await store(email, action.purpose);
+    await expect(verifyEmailOtp(email, '123456', done, action))
+      .rejects.toMatchObject({ statusCode: 429, retryAfterSeconds: expect.any(Number) });
+    await expect(verifyEmailOtp(email, '123456', done, { ...action, userId: crypto.randomUUID() })).resolves.toBeUndefined();
+    await store(email, 'login');
+    await expect(verifyEmailOtp(email, '123456', done)).resolves.toBeUndefined();
   });
 });
 

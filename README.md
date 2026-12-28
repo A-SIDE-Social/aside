@@ -80,6 +80,8 @@ OTP sign-in without wiring Postmark. Use the seeded invite code
 Backend runtime config is env-driven. Important public-facing values:
 
 - `PUBLIC_APP_URL`: base URL for local/self-hosted web links.
+- `PUBLIC_API_URL`: where browsers reach the API, for links in sign-in
+  emails. Defaults to `PUBLIC_APP_URL`.
 - `INVITE_LINK_HOST`: base URL used when the server creates personal
   invite links.
 - `INVITE_LINK_ALLOWED_HOSTS`: comma-separated hosts accepted when a
