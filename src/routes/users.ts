@@ -397,7 +397,7 @@ router.delete(
     await verifyEmailOtp(email, code, async client => {
       if (!await currentSession(client, userId, refresh_token)) throw sessionChanged();
       if (!await deleteUserWith(client, userId)) throw new AppError(404, 'User not found');
-    }, 'account-deletion');
+    }, { purpose: 'account-deletion', userId });
     closeEndedConnections(userId);
     void sendAccountDeletedNotice(email).catch(() => { console.warn('[Email] Deletion notice failed'); });
 

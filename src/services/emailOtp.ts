@@ -1,14 +1,57 @@
 import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
 import { PoolClient } from 'pg';
 import { config } from '../config';
 import { getClient, query } from '../db/pool';
-import { OtpDeliveryError, sendOtpEmail, EmailOtpPurpose } from '../email';
+import { OtpDeliveryError, sendLockedLoginEmail, sendOtpEmail, EmailOtpPurpose } from '../email';
 import { AppError } from '../middleware/errorHandler';
 
 // Each code allows five tries, and this caps them across codes. Enough for
 // any number of typos, but far too few to work through a million codes.
 export const MAX_WRONG_CODES_PER_DAY = 50;
 const hash = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
+
+/** Something a signed-in account confirms with an emailed code. */
+export interface AccountAction {
+  purpose: Exclude<EmailOtpPurpose, 'login'>;
+  userId: string;
+}
+
+// Anyone can try to sign in, so those codes are counted by address. The rest
+// need an account and are counted for that account only. Both are stored in
+// email_hash.
+const countKey = (email: string, action?: AccountAction) =>
+  hash(action ? `${action.purpose}:${action.userId}` : email);
+
+async function wrongCodes(client: Pick<PoolClient, 'query'>, key: string): Promise<{ wrong: number; retry_after: number }> {
+  const { rows } = await client.query(
+    `SELECT count(*)::int AS wrong,
+            CEIL(EXTRACT(EPOCH FROM min(failed_at) + INTERVAL '24 hours' - now()))::int AS retry_after
+     FROM email_otp_failures WHERE email_hash = $1 AND failed_at > now() - INTERVAL '24 hours'`, [key]);
+  return rows[0];
+}
+
+const UNLOCK = 'sign-in-unlock';
+const unlockKey = () => crypto.createHmac('sha256', config.jwtSecret).update('sign-in-unlock-v1').digest();
+
+/** Only ever emailed to the address itself, so opening it proves who's asking. */
+function unlockLink(email: string): string {
+  const token = jwt.sign({ key: countKey(email) }, unlockKey(), { algorithm: 'HS256', audience: UNLOCK, expiresIn: '1h' });
+  return `${config.publicApiUrl}/sign-in/unlock?token=${token}`;
+}
+
+/** What an unlock link is for, or null if it's expired or not one of ours. */
+export function readUnlockToken(token: unknown): string | null {
+  if (typeof token !== 'string' || token.length > 1024) return null;
+  try {
+    const payload = jwt.verify(token, unlockKey(), { algorithms: ['HS256'], audience: UNLOCK });
+    return typeof payload !== 'string' && typeof payload.key === 'string' ? payload.key : null;
+  } catch { return null; }
+}
+
+export async function clearWrongCodes(key: string): Promise<void> {
+  await query('DELETE FROM email_otp_failures WHERE email_hash = $1', [key]);
+}
 
 export function usesReviewCode(email: string, now = Date.now()): boolean {
   return config.nodeEnv === 'production' && !!config.devOtp
@@ -34,6 +77,7 @@ export async function requestEmailOtp(
 
   const client = await getClient();
   let otpId: string;
+  let locked = false;
   try {
     await client.query('BEGIN');
     // Serialize the check and replacement even when there is no existing row.
@@ -54,6 +98,7 @@ export async function requestEmailOtp(
       [email, codeHash, purpose],
     );
     otpId = rows[0].id;
+    locked = purpose === 'login' && (await wrongCodes(client, countKey(email))).wrong >= MAX_WRONG_CODES_PER_DAY;
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {
@@ -67,6 +112,7 @@ export async function requestEmailOtp(
   if (skipDelivery) return;
   try {
     if (sendInstead) await sendInstead(email);
+    else if (locked) await sendLockedLoginEmail(email, code, unlockLink(email));
     else if (purpose === 'login') await sendOtpEmail(email, code);
     else await sendOtpEmail(email, code, purpose);
   } catch (error) {
@@ -90,8 +136,10 @@ export async function verifyEmailOtp<T>(
   email: string,
   code: string,
   complete: (client: PoolClient) => Promise<T>,
-  purpose: EmailOtpPurpose = 'login',
+  action?: AccountAction,
 ): Promise<T> {
+  const purpose: EmailOtpPurpose = action?.purpose ?? 'login';
+  const key = countKey(email, action);
   const client = await getClient();
   let inTransaction = false;
   try {
@@ -109,18 +157,19 @@ export async function verifyEmailOtp<T>(
       throw new AppError(429, 'Too many attempts. Please request a new code.',
         'otp_attempt_limit', 'otp_attempt_limit');
     }
-    const { rows: [recent] } = await client.query(
-      `SELECT count(*)::int AS wrong,
-              CEIL(EXTRACT(EPOCH FROM min(failed_at) + INTERVAL '24 hours' - now()))::int AS retry_after
-       FROM email_otp_failures WHERE email_hash = $1 AND failed_at > now() - INTERVAL '24 hours'`, [hash(email)]);
+    const recent = await wrongCodes(client, key);
     if (recent.wrong >= MAX_WRONG_CODES_PER_DAY) {
+      if (!action) {
+        throw new AppError(429, 'Too many wrong codes for this email. Request a new code, then open the link we send with it.',
+          'otp_attempt_limit', 'otp_attempt_limit');
+      }
       throw new AppError(429, 'Too many attempts. Please try again tomorrow.',
         'otp_attempt_limit', 'otp_attempt_limit', Math.max(1, recent.retry_after));
     }
     if (hash(code) !== otp.code_hash) {
       await client.query('UPDATE email_otps SET attempts = attempts + 1 WHERE id = $1', [otp.id]);
       await client.query("DELETE FROM email_otp_failures WHERE failed_at < now() - INTERVAL '24 hours'");
-      await client.query('INSERT INTO email_otp_failures (email_hash) VALUES ($1)', [hash(email)]);
+      await client.query('INSERT INTO email_otp_failures (email_hash) VALUES ($1)', [key]);
       await client.query('COMMIT');
       inTransaction = false;
       throw new AppError(400, 'Invalid code', 'otp_incorrect', 'otp_invalid');

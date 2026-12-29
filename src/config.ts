@@ -115,6 +115,8 @@ export const config = {
   revenuecatApiKey: process.env.REVENUECAT_API_KEY || '',
   adminUserIds: (process.env.ADMIN_USER_IDS || '').split(',').filter(Boolean),
   publicAppUrl,
+  // Where people's browsers reach this API, for links in emails.
+  publicApiUrl: stripTrailingSlash(process.env.PUBLIC_API_URL || publicAppUrl),
   corsAllowedOrigins: envList('CORS_ALLOWED_ORIGINS', [publicAppUrl]),
   inviteLinkHost,
   inviteLinkAllowedHosts: envList(
