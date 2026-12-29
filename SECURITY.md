@@ -59,8 +59,12 @@ Include:
 
 ## Bug bounty
 
-We're a small team and don't run a formal bounty program yet.
-Token rewards are available for impactful findings:
+A/SIDE still has no funding and virtually zero revenue.
+We can’t offer payouts right now.
+
+We decide whether to offer a reward and how much to pay on a
+case-by-case basis. Even confirmed findings may receive no payment.
+The amounts below are maximums.
 
 - **Critical** (account takeover, full E2EE compromise, mass PII
   exposure): up to **$2,000**.
@@ -71,8 +75,8 @@ Token rewards are available for impactful findings:
 - **Low / informational**: a thank-you and credit in the release
   notes.
 
-Amounts are at our discretion based on severity, novelty, and
-quality of the report.
+We consider severity, novelty, and the quality of the report when
+making that decision.
 
 ## Upstream audits
 
