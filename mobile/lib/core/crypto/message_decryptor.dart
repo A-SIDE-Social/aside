@@ -97,6 +97,7 @@ class MessageDecryptor {
           senderUserId: message.senderId,
           conversationId: message.conversationId,
           skdmBytes: key,
+          sentAt: message.createdAt,
           messageId: message.id,
         );
       } else {
@@ -137,6 +138,7 @@ class MessageDecryptor {
               senderUserId: message.senderId,
               conversationId: message.conversationId,
               ciphertext: ciphertext,
+              sentAt: message.createdAt,
               messageId: message.id,
             )
           : await _signal.decryptMessageFrom(

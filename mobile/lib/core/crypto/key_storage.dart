@@ -113,6 +113,10 @@ class CryptoUpdate {
     String senderUserId,
     Uint8List record
   })? senderKey;
+
+  /// Which of the sender's two records [senderKey] replaces. See
+  /// [KeyStorage.loadSenderKey].
+  final bool afterRefresh;
   final ({
     String conversationId,
     String ownUserId,
@@ -128,6 +132,7 @@ class CryptoUpdate {
     this.usedOneTimePreKey,
     this.usedKyberPreKey,
     this.senderKey,
+    this.afterRefresh = false,
     this.delivery,
     this.plaintext,
   });
@@ -153,6 +158,8 @@ const _peerIdentityPrefix = '${_prefix}peer_identity:';
 // group is a simple prefix scan. Conversation ids are UUIDs so the
 // `:` separator is unambiguous.
 const _senderKeyPrefix = '${_prefix}senderkey:';
+const _refreshedSenderKeyPrefix = '${_prefix}senderkey_refreshed:';
+const _groupKeysRefreshedAt = '${_prefix}group_keys_refreshed_at';
 // Phase 1f: epoch of the currently-stored sender-key record for
 // `(conversationId, ownUserId)`. Compared against the conversation's
 // `epoch` on send — when the conversation has advanced past the
@@ -246,10 +253,19 @@ abstract class KeyStorage {
     String senderUserId,
     Uint8List recordSerialized,
   );
+
+  /// Keys sent since [loadGroupKeysRefreshedAt] are kept apart from the ones
+  /// this phone already had, which only open messages from before then.
   Future<Uint8List?> loadSenderKey(
     String conversationId,
-    String senderUserId,
-  );
+    String senderUserId, {
+    bool afterRefresh = false,
+  });
+
+  /// When everyone in our groups was asked for new keys, by the server's
+  /// clock. Null until that has happened.
+  Future<DateTime?> loadGroupKeysRefreshedAt();
+  Future<void> saveGroupKeysRefreshedAt(DateTime time);
   Future<void> deleteSenderKey(String conversationId, String senderUserId);
 
   /// All sender user ids with a stored record in this group,
@@ -359,8 +375,8 @@ class SecureKeyStorage implements KeyStorage {
       else if (update.dropSession)
         '$_sessionPrefix${update.peerUserId}': null,
       if (senderKey != null)
-        _senderKeyStorageKey(senderKey.conversationId, senderKey.senderUserId):
-            _encodeBytes(senderKey.record),
+        _senderKeyStorageKey(senderKey.conversationId, senderKey.senderUserId,
+            afterRefresh: update.afterRefresh): _encodeBytes(senderKey.record),
       if (delivery != null) ...{
         _groupDeliveryKey(delivery.conversationId, delivery.ownUserId):
             jsonEncode(delivery.value.toJson()),
@@ -764,8 +780,20 @@ class SecureKeyStorage implements KeyStorage {
     );
   }
 
-  String _senderKeyStorageKey(String conversationId, String senderUserId) =>
-      '$_senderKeyPrefix$conversationId:$senderUserId';
+  String _senderKeyStorageKey(String conversationId, String senderUserId,
+          {bool afterRefresh = false}) =>
+      '${afterRefresh ? _refreshedSenderKeyPrefix : _senderKeyPrefix}'
+      '$conversationId:$senderUserId';
+
+  @override
+  Future<DateTime?> loadGroupKeysRefreshedAt() async {
+    final raw = await _storage.read(key: _groupKeysRefreshedAt);
+    return raw == null ? null : DateTime.parse(raw);
+  }
+
+  @override
+  Future<void> saveGroupKeysRefreshedAt(DateTime time) => _storage.write(
+      key: _groupKeysRefreshedAt, value: time.toUtc().toIso8601String());
 
   @override
   Future<void> saveSenderKey(
@@ -782,10 +810,12 @@ class SecureKeyStorage implements KeyStorage {
   @override
   Future<Uint8List?> loadSenderKey(
     String conversationId,
-    String senderUserId,
-  ) async {
+    String senderUserId, {
+    bool afterRefresh = false,
+  }) async {
     final raw = await _storage.read(
-        key: _senderKeyStorageKey(conversationId, senderUserId));
+        key: _senderKeyStorageKey(conversationId, senderUserId,
+            afterRefresh: afterRefresh));
     if (raw == null) return null;
     return _decodeBytes(raw);
   }

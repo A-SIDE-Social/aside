@@ -116,6 +116,20 @@ export const keyBundleLimit: RequestHandler = isTest
       message: { error: 'Too many keybundle fetches, please try again later' },
     });
 
+// Each one makes every member of the person's groups send a new key. The app
+// needs it once per install, plus retries.
+export const groupKeyRefreshLimit: RequestHandler = isTest
+  ? noop
+  : rateLimit({
+      windowMs: 24 * 60 * 60 * 1000,
+      max: isDev ? 500 : 10,
+      keyGenerator: (req, res) => (req as any).user?.userId ?? ipKeyGenerator(req.ip ?? '', false),
+      standardHeaders: true,
+      legacyHeaders: false,
+      validate: { trustProxy: false },
+      message: { error: 'Too many requests, please try again later' },
+    });
+
 // Per-user bucket for GET /v1/users/by-slug/:slug. The endpoint
 // returns minimal payload (id + display_name + avatar_url) for the
 // in-app "Send request to [Name]?" confirmation screen. We rate-limit

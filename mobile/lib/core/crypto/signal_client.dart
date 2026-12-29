@@ -755,9 +755,11 @@ class SignalClient {
 
   /// Checks the key a message or saved session [presents] against the one we
   /// trust. A first contact is checked with the server before it's trusted.
+  /// With a [sessionKey] but no trusted key, a different key is a change.
   Future<({Uint8List identity, bool isNew})> _checkIdentity(
     String peerUserId,
     Uint8List presents,
+    Uint8List? sessionKey,
     FetchIdentity fetchIdentity,
   ) async {
     final known = await _storage.loadPeerIdentityInfo(peerUserId);
@@ -771,9 +773,14 @@ class SignalClient {
       throw const PeerIdentityUnavailable();
     }
     if (!_bytesEqual(registered, presents)) throw const PeerIdentityMismatch();
-    if (known == null) return (identity: presents, isNew: true);
+    // Older versions could save a session without recording whose it was.
+    final previous = known ??
+        (sessionKey == null || _bytesEqual(sessionKey, presents)
+            ? null
+            : PeerIdentityInfo(identityPublic: sessionKey));
+    if (previous == null) return (identity: presents, isNew: true);
     await _storage.savePeerIdentityInfo(
-        peerUserId, known.withPending(presents));
+        peerUserId, previous.withPending(presents));
     throw PeerIdentityChanged(peerUserId);
   }
 
@@ -876,8 +883,8 @@ class SignalClient {
       final ({Uint8List identity, bool isNew}) checked;
       if (messageType == 2) {
         final info = prekeyMessageInfo(ciphertext: ciphertext);
-        checked =
-            await _checkIdentity(peerUserId, info.identityKey, fetchIdentity);
+        checked = await _checkIdentity(
+            peerUserId, info.identityKey, sessionKey, fetchIdentity);
         final spk = await _storage.loadSignedPreKey();
         if (spk == null) {
           throw StateError('no signed prekey; call generateInitialKeys()');
@@ -912,7 +919,8 @@ class SignalClient {
             'no session with $peerUserId for SignalMessage decrypt',
           );
         }
-        checked = await _checkIdentity(peerUserId, sessionKey, fetchIdentity);
+        checked = await _checkIdentity(
+            peerUserId, sessionKey, sessionKey, fetchIdentity);
         result = decryptSignal1To1(
           ownUserId: ownUserId,
           remoteUserId: peerUserId,
@@ -1017,6 +1025,43 @@ class SignalClient {
         )));
       });
 
+  /// Asks everyone in our groups for new keys, once. Messages from before then
+  /// still open with the keys this phone already had. Later ones need a new
+  /// key.
+  ///
+  /// [askEveryone] returns when the server did it.
+  Future<void> refreshGroupKeys(Future<DateTime> Function() askEveryone) =>
+      _refreshing ??= () async {
+        await initialize();
+        if (await _storage.loadGroupKeysRefreshedAt() != null) return;
+        await _storage.saveGroupKeysRefreshedAt(await askEveryone());
+      }()
+          .whenComplete(() => _refreshing = null);
+
+  Future<void>? _refreshing;
+
+  /// For a phone that has just made its keys, so nobody has sent it any yet.
+  Future<void> skipGroupKeyRefresh() async {
+    if (await _storage.loadGroupKeysRefreshedAt() != null) return;
+    await _storage.saveGroupKeysRefreshedAt(DateTime.utc(1970));
+  }
+
+  static const _oldGroupKeysLast = Duration(days: 60);
+
+  /// Whether something sent at [sentAt] goes with the keys sent since the
+  /// refresh. Waits for one in progress, or a key arriving just after it could
+  /// be saved with the old ones.
+  Future<bool> _isAfterRefresh(DateTime sentAt) async {
+    await _refreshing?.catchError((Object _) {});
+    final refreshed = await _storage.loadGroupKeysRefreshedAt();
+    if (refreshed == null) return false;
+    if (!sentAt.isBefore(refreshed)) return true;
+    if (DateTime.now().difference(refreshed) > _oldGroupKeysLast) {
+      throw StateError('sent with a group key that is no longer accepted');
+    }
+    return false;
+  }
+
   /// Processes a peer's SKDM after the caller has 1:1-decrypted it
   /// via [decryptMessageFrom]. Merges into our sender-key store so
   /// subsequent group messages from that sender decrypt cleanly. With a
@@ -1026,12 +1071,15 @@ class SignalClient {
     required String senderUserId,
     required String conversationId,
     required Uint8List skdmBytes,
+    required DateTime sentAt,
     String? messageId,
   }) async {
     await initialize();
+    final afterRefresh = await _isAfterRefresh(sentAt);
     return _locked(_groupLock(conversationId, senderUserId), () async {
-      final existing =
-          await _storage.loadSenderKey(conversationId, senderUserId);
+      final existing = await _storage.loadSenderKey(
+          conversationId, senderUserId,
+          afterRefresh: afterRefresh);
       final updated = processGroupSenderKey(
         senderUserId: senderUserId,
         conversationId: conversationId,
@@ -1044,6 +1092,7 @@ class SignalClient {
           senderUserId: senderUserId,
           record: updated
         ),
+        afterRefresh: afterRefresh,
         plaintext:
             messageId == null ? null : (id: messageId, text: handledText),
       ));
@@ -1090,15 +1139,18 @@ class SignalClient {
     required String senderUserId,
     required String conversationId,
     required Uint8List ciphertext,
+    required DateTime sentAt,
     String? messageId,
   }) async {
     await initialize();
+    final afterRefresh = await _isAfterRefresh(sentAt);
     return _locked(_groupLock(conversationId, senderUserId), () async {
       final saved =
           messageId == null ? null : await _storage.loadPlaintext(messageId);
       if (saved != null) return Uint8List.fromList(utf8.encode(saved));
-      final senderRecord =
-          await _storage.loadSenderKey(conversationId, senderUserId);
+      final senderRecord = await _storage.loadSenderKey(
+          conversationId, senderUserId,
+          afterRefresh: afterRefresh);
       if (senderRecord == null) {
         throw StateError(
           'no sender-key record for sender=$senderUserId in '
@@ -1117,6 +1169,7 @@ class SignalClient {
           senderUserId: senderUserId,
           record: result.updatedRecord
         ),
+        afterRefresh: afterRefresh,
         plaintext: messageId == null
             ? null
             : (id: messageId, text: utf8.decode(result.plaintext)),

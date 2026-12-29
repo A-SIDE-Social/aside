@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { query, getClient } from '../db/pool';
+import { query, getClient, inTransaction } from '../db/pool';
 import { asyncHandler } from '../helpers';
 import { AppError } from '../middleware/errorHandler';
 import type { PoolClient } from 'pg';
@@ -8,7 +8,7 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import { requestEmailOtp, verifyEmailOtp } from '../services/emailOtp';
-import { authLimit, writeLimit } from '../middleware/rateLimit';
+import { authLimit, groupKeyRefreshLimit, writeLimit } from '../middleware/rateLimit';
 import { verifyIdentitySignature } from '../lib/identitySignature';
 import { sendMessagingChangedEmail } from '../email';
 import { currentSession, digest, Queryable, sessionChanged } from '../lib/session';
@@ -468,6 +468,20 @@ router.get('/keys/status', asyncHandler(async (req: any, res: any) => {
     identity_verified: !!active?.owner_session_id && !!active.identity_verified_at,
     ...await remainingPrekeys({ query }, userId),
   });
+}));
+
+// Has everyone in this person's groups send new keys. Anything sent after the
+// time returned uses a key made after it too, so the app can stop accepting
+// the ones it already had.
+router.post('/keys/group-refresh', groupKeyRefreshLimit, asyncHandler(async (req: any, res: any) => {
+  const userId = req.user!.userId;
+  if (req.body?.owner_user_id !== userId) throw new AppError(403, 'Encryption keys belong to a different account');
+  const refreshedAt = await inTransaction(async client => {
+    await bumpGroupEpochs(client, userId);
+    const { rows } = await client.query('SELECT clock_timestamp() AS now');
+    return rows[0].now;
+  });
+  res.set('Cache-Control', 'private, no-store').json({ refreshed_at: refreshedAt });
 }));
 
 const claimExpired = () => new AppError(409, 'Request a new challenge and retry.', undefined, 'key_claim_expired');

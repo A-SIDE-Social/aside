@@ -72,7 +72,10 @@ void main() {
         fetchIdentity: () => identityOf(peer));
     expect(received, freshKey.distribution);
     await newPhone.processGroupSenderKeyFrom(
-        senderUserId: 'peer', conversationId: groupId, skdmBytes: received);
+        senderUserId: 'peer',
+        conversationId: groupId,
+        skdmBytes: received,
+        sentAt: DateTime.now());
     final groupCiphertext = await peer.encryptGroupMessage(
         ownUserId: 'peer',
         conversationId: groupId,
@@ -81,7 +84,8 @@ void main() {
         utf8.decode(await newPhone.decryptGroupMessage(
             senderUserId: 'peer',
             conversationId: groupId,
-            ciphertext: groupCiphertext)),
+            ciphertext: groupCiphertext,
+            sentAt: DateTime.now())),
         'after transfer');
     expect(await peerStore.loadPlaintext('old-message'), 'before transfer');
     expect((await newStore.loadIdentityKeyPair())!.publicKey,

@@ -150,6 +150,36 @@ void main() {
         isEmpty);
   });
 
+  test('group keys sent after the refresh are kept apart', () async {
+    final storage = SecureKeyStorage(storage: platform);
+    CryptoUpdate key(int value, {bool afterRefresh = false}) => CryptoUpdate(
+        senderKey: (
+          conversationId: 'chat',
+          senderUserId: 'friend',
+          record: _bytes(value)
+        ),
+        afterRefresh: afterRefresh,
+        plaintext: (id: 'm$value', text: 'handled'));
+    Future<List<int?>> saved() async => [
+          (await storage.loadSenderKey('chat', 'friend'))?.first,
+          (await storage.loadSenderKey('chat', 'friend', afterRefresh: true))
+              ?.first,
+        ];
+    await storage.apply(key(1));
+    expect(await saved(), [1, null]);
+    await storage.apply(key(2, afterRefresh: true));
+    expect(await saved(), [1, 2]);
+
+    expect(await storage.loadGroupKeysRefreshedAt(), isNull);
+    final time = DateTime.utc(2026, 12, 28, 12, 30, 15, 250);
+    await storage.saveGroupKeysRefreshedAt(time.toLocal());
+    expect(await SecureKeyStorage(storage: platform).loadGroupKeysRefreshedAt(),
+        time);
+    await storage.wipe();
+    expect(await saved(), [null, null]);
+    expect(await storage.loadGroupKeysRefreshedAt(), isNull);
+  });
+
   test('waiting group keys are read once, and a damaged one is dropped',
       () async {
     final message = Message(

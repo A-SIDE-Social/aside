@@ -106,6 +106,7 @@ class KeyRegistrySync {
           'owner_user_id': ownerUserId,
           'existing_only': legacy,
         });
+    if (!existed) await _signal.skipGroupKeyRefresh();
     Map<String, dynamic> uploaded;
     try {
       uploaded = await upload(bundle);
@@ -147,6 +148,12 @@ class KeyRegistrySync {
     await _signal.setKeyOwner(ownerUserId);
     await _signal.completePrekeyRecovery();
     _work.pending = null; // The full saved bundle was reconciled.
+    try {
+      await _signal.refreshGroupKeys(
+          () => _api.refreshGroupKeys(ownerUserId: ownerUserId));
+    } catch (_) {
+      debugPrint('Group keys not refreshed yet; the next launch tries again');
+    }
     return !existed;
   }
 

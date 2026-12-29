@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -40,6 +41,10 @@ class _Server {
 
   /// Runs before a message is stored. Throw to refuse it.
   void Function(Map<String, dynamic> message)? beforeStore;
+
+  var _ticks = 0;
+  DateTime now() =>
+      DateTime.now().toUtc().add(Duration(milliseconds: _ticks++));
 
   void check() {
     if (!online) throw DioException(requestOptions: RequestOptions(path: '/'));
@@ -104,10 +109,7 @@ class _Api extends Mock implements ApiService {
       'conversation_id': conversationId,
       'sender_id': userId,
       'sender_display_name': userId,
-      'created_at': DateTime.now()
-          .toUtc()
-          .add(Duration(milliseconds: server.messages.length))
-          .toIso8601String(),
+      'created_at': server.now().toIso8601String(),
       'ciphertext': ciphertextBase64,
       'envelope_type': envelopeType,
       'protocol_version': protocolVersion,
@@ -119,6 +121,29 @@ class _Api extends Mock implements ApiService {
     }
     server.messages.add(message);
     return message;
+  }
+}
+
+/// Sends as Alice with a group key made on another phone.
+class _OldKey {
+  _OldKey(this.server);
+  final _Server server;
+  final signal = SignalClient(InMemoryKeyStorage());
+
+  Future<Uint8List> key() async => (await signal.prepareGroupKey(
+          ownUserId: 'alice', conversationId: _group, currentEpoch: 0))
+      .distribution;
+
+  Future<void> write(String text) async {
+    final ciphertext = await signal.encryptGroupMessage(
+        ownUserId: 'alice',
+        conversationId: _group,
+        plaintext: encodeTextEnvelope(text));
+    await _Api(server, 'alice').sendMessage(_group,
+        ciphertextBase64: base64.encode(ciphertext),
+        envelopeType: 'signal_group',
+        protocolVersion: 1,
+        conversationEpoch: server.epoch);
   }
 }
 
@@ -138,6 +163,12 @@ class _Phone {
         await signal.generateInitialKeys(otpkCount: 8, kyberCount: 8);
     server.nextKey.remove(userId);
   }
+
+  Future<void> refreshGroupKeys() => signal.refreshGroupKeys(() async {
+        server.check();
+        server.epoch++;
+        return server.now();
+      });
 
   Future<SentMessage> write(String text, {String? to}) => sender.send(
       Conversation(
@@ -273,6 +304,42 @@ void main() {
       await alice.write('welcome back', to: 'bob');
       expect((await newPhone.read()).last, 'welcome back');
       expect((await alice.open()).changedSenders, isEmpty);
+    });
+
+    test('a new phone is asked about when only the session was saved',
+        () async {
+      await alice.write('one', to: 'bob');
+      await bob.read();
+      await bob.write('two', to: 'alice');
+      await alice.read();
+      final before = await trusted(alice, 'bob');
+      final session = await alice.store.loadSession('bob');
+      alice.store.forgetTrustedKey('bob');
+
+      final newPhone = _Phone(server, 'bob');
+      await newPhone.register();
+      await newPhone.write('new phone!', to: 'alice');
+      final held = await alice.open();
+      expect(held.changedSenders, {'bob'});
+      expect(held.messages.first.body, isNull);
+      expect(await alice.store.loadSession('bob'), session);
+      expect(await trusted(alice, 'bob'), before);
+
+      await alice.sender.accept(['bob']);
+      expect(await alice.read(), ['one', 'two', 'new phone!']);
+    });
+
+    test('a saved session keeps working when its key wasn’t recorded',
+        () async {
+      await alice.write('one', to: 'bob');
+      await bob.read();
+      bob.store.forgetTrustedKey('alice');
+      await alice.write('two', to: 'bob');
+      final opened = await bob.open();
+      expect(opened.changedSenders, isEmpty);
+      expect(opened.messages.first.body, 'two');
+      expect(await trusted(bob, 'alice'),
+          server.registered['alice']!.identityPublic);
     });
 
     test('a failed save loses nothing', () async {
@@ -477,6 +544,123 @@ void main() {
       };
       await alice.write('two');
       expect(await bob.read(), ['one', 'two']);
+    });
+
+    test('a group key saved before the refresh can’t open newer messages',
+        () async {
+      await alice.write('hi');
+      await bob.read();
+      final oldKey = _OldKey(server);
+      await bob.signal.processGroupSenderKeyFrom(
+          senderUserId: 'alice',
+          conversationId: _group,
+          skdmBytes: await oldKey.key(),
+          sentAt: server.now());
+      await oldKey.write('old key');
+      expect(await bob.read(), ['hi', 'old key']);
+
+      await bob.refreshGroupKeys();
+      await oldKey.write('old key again');
+      expect((await bob.read()).last, isNull);
+      await alice.write('new key');
+      await oldKey.write('old key once more');
+      expect((await bob.read()).skip(2), [null, 'new key', null]);
+    });
+
+    test('a leftover copy of an old group key stays with the old ones',
+        () async {
+      final oldKey = _OldKey(server);
+      final key = encodeGroupSkdmEnvelope(
+          groupConversationId: _group, skdmBytes: await oldKey.key());
+      await _Api(server, 'alice').sendMessage(_group,
+          ciphertextBase64: base64.encode(key),
+          envelopeType: 'signal_skdm',
+          protocolVersion: 2,
+          recipientId: 'bob');
+      // Decrypted by an older version, which was closed before applying it.
+      await bob.store.savePlaintext('m1', utf8.decode(key));
+      await bob.refreshGroupKeys();
+      await oldKey.write('hello');
+      final opened = await bob.open();
+      expect(opened.gotGroupKey, isTrue);
+      expect(opened.messages.single.body, isNull);
+    });
+
+    test('nothing sent around the refresh is lost', () async {
+      await alice.write('one');
+      await bob.read();
+      await alice.write('two');
+      await cara.write('three');
+      await bob.refreshGroupKeys();
+      await cara.write('four');
+      await alice.write('five');
+      expect(await bob.read(), ['one', 'two', 'three', 'four', 'five']);
+      expect(await cara.read(), ['one', 'two', 'three', 'four', 'five']);
+      await cara.refreshGroupKeys();
+      await bob.write('six');
+      await alice.write('seven');
+      for (final phone in [alice, bob, cara]) {
+        expect((await phone.read()).skip(5), ['six', 'seven']);
+      }
+    });
+
+    test('a key that arrives during the refresh counts as new', () async {
+      await alice.write('one');
+      await bob.read();
+      final answer = Completer<void>();
+      final refreshing = bob.signal.refreshGroupKeys(() async {
+        server.epoch++;
+        final time = server.now();
+        await answer.future;
+        return time;
+      });
+      await alice.write('two');
+      final reading = bob.read();
+      await pumpEventQueue();
+      answer.complete();
+      await refreshing;
+      expect(await reading, ['one', 'two']);
+      await alice.write('three');
+      expect(await bob.read(), ['one', 'two', 'three']);
+    });
+
+    test('a failed refresh changes nothing and is tried again', () async {
+      await alice.write('one');
+      await bob.read();
+      server.online = false;
+      await expectLater(bob.refreshGroupKeys(), throwsA(isA<DioException>()));
+      server.online = true;
+      expect(await bob.store.loadGroupKeysRefreshedAt(), isNull);
+      await alice.write('two');
+      expect(await bob.read(), ['one', 'two']);
+      await bob.refreshGroupKeys();
+      final epoch = server.epoch;
+      await bob.refreshGroupKeys();
+      expect(server.epoch, epoch);
+      await alice.write('three');
+      expect(await bob.read(), ['one', 'two', 'three']);
+    });
+
+    test('a phone with new keys needs no refresh', () async {
+      await bob.signal.skipGroupKeyRefresh();
+      await bob.refreshGroupKeys();
+      expect(server.epoch, 0);
+      await alice.write('one');
+      expect(await bob.read(), ['one']);
+    });
+
+    test('old group keys stop working for good after 60 days', () async {
+      await alice.write('one');
+      await bob.store.saveGroupKeysRefreshedAt(
+          DateTime.now().toUtc().subtract(const Duration(days: 61)));
+      final old = Message.fromJson({
+        ...server.messages.last,
+        'created_at': DateTime.now()
+            .toUtc()
+            .subtract(const Duration(days: 62))
+            .toIso8601String(),
+      });
+      expect(await bob.read([old]), [null]);
     });
 
     test('a group key only counts for the group it arrived in', () async {

@@ -79,6 +79,39 @@ void main() {
         .thenAnswer((_) async => _fakeBundle());
     when(() => api.uploadDeviceKeys(any()))
         .thenAnswer((_) async => <String, dynamic>{});
+    when(() => signal.skipGroupKeyRefresh()).thenAnswer((_) async {});
+    when(() => signal.refreshGroupKeys(any())).thenAnswer((i) async =>
+        await (i.positionalArguments.single as Future<DateTime> Function())());
+    when(() => api.refreshGroupKeys(ownerUserId: any(named: 'ownerUserId')))
+        .thenAnswer((_) async => DateTime.utc(2026));
+  });
+
+  group('group keys', () {
+    test('are refreshed once existing keys are confirmed', () async {
+      when(() => signal.hasKeys()).thenAnswer((_) async => true);
+      await sync.ensureKeysInitialized(ownerUserId: 'owner');
+      verifyInOrder([
+        () => api.uploadDeviceKeys(any()),
+        () => api.refreshGroupKeys(ownerUserId: 'owner'),
+      ]);
+      verifyNever(() => signal.skipGroupKeyRefresh());
+    });
+
+    test('a failed refresh doesn’t stop messaging from starting', () async {
+      when(() => signal.hasKeys()).thenAnswer((_) async => true);
+      when(() => api.refreshGroupKeys(ownerUserId: 'owner'))
+          .thenThrow(DioException(requestOptions: RequestOptions(path: '/')));
+      expect(await sync.ensureKeysInitialized(ownerUserId: 'owner'), isFalse);
+    });
+
+    test('are marked new before anyone can send to a new phone', () async {
+      when(() => signal.hasKeys()).thenAnswer((_) async => false);
+      await sync.ensureKeysInitialized(ownerUserId: 'owner');
+      verifyInOrder([
+        () => signal.skipGroupKeyRefresh(),
+        () => api.uploadDeviceKeys(any()),
+      ]);
+    });
   });
 
   group('ensureKeysInitialized', () {

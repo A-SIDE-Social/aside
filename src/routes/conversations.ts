@@ -22,6 +22,8 @@ const MAX_GROUP_NAME_LENGTH = 50;
 // Photos are uploaded separately, so a message only holds text and keys.
 const MAX_CIPHERTEXT_LENGTH = 64 * 1024;
 
+const staleEpoch = () => new AppError(409, 'stale conversation epoch; refetch conversation before sending');
+
 // Loose UUID v4 shape check — same as comments.ts.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -714,6 +716,7 @@ router.post(
       );
     }
 
+    let expectedEpoch: number | null = null;
     if (conv.conversation_type === 'group' && envelopeType === 'signal_group') {
       if (
         typeof conversation_epoch !== 'number' ||
@@ -724,31 +727,33 @@ router.post(
           'conversation_epoch is required for signal_group messages',
         );
       }
-      if (conversation_epoch !== Number(conv.epoch ?? 0)) {
-        throw new AppError(
-          409,
-          'stale conversation epoch; refetch conversation before sending',
-        );
-      }
+      expectedEpoch = conversation_epoch;
+      if (expectedEpoch !== Number(conv.epoch ?? 0)) throw staleEpoch();
     }
 
+    // Checked again while saving, so a message made with an old group key can't
+    // slip in just after everyone was asked for new ones.
     const { rows: messages } = await measureStage('message_persist', () => query(
       `INSERT INTO messages (
-         conversation_id, sender_id, body, media_url,
+         conversation_id, sender_id,
          ciphertext, envelope_type, protocol_version, recipient_id
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+       )
+       SELECT id, $2::uuid, $3::bytea, $4::text, $5::int, $6::uuid
+       FROM conversations WHERE id = $1 AND ($7::int IS NULL OR epoch = $7)
+       FOR SHARE
+       RETURNING *`,
       [
         id,
         userId,
-        null,
-        null,
         ciphertextBuf,
         envelopeType,
         protocolVersion,
         targetedRecipientId,
+        expectedEpoch,
       ],
     ));
     const message = messages[0];
+    if (!message) throw staleEpoch();
     // Wire-format: serialize bytea as base64 so clients get a
     // JSON-friendly payload. Null stays null.
     if (message.ciphertext) {

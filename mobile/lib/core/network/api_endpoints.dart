@@ -112,6 +112,7 @@ class ApiEndpoints {
   static const deviceKeysReplenish = '$base/devices/keys/replenish';
   static const deviceKeysRotateSigned = '$base/devices/keys/rotate-signed';
   static const deviceKeysStatus = '$base/devices/keys/status';
+  static const deviceKeysGroupRefresh = '$base/devices/keys/group-refresh';
   static const deviceKeysChallenge = '$base/devices/keys/challenge';
   static const deviceKeysClaim = '$base/devices/keys/claim';
   static const accountDeletionCode = '$base/users/me/deletion-code';
